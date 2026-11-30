@@ -76,6 +76,13 @@ def generate_script(
     body = "\n\n".join(s.strip() for s in sources if s and s.strip())
     if not body:
         raise EngineError("Cannot generate a script: no content in the sources")
+    if len(body) > settings.ENGINE_MAX_SOURCE_CHARS:
+        # Before any paid call: one oversized source would otherwise go into a
+        # single script call, and be billed again on retry.
+        raise EngineError(
+            f"The sources total {len(body):,} characters; an episode can use at most "
+            f"{settings.ENGINE_MAX_SOURCE_CHARS:,}. Remove a source or split it across episodes."
+        )
 
     chunks = _chunk(body) if longform else [body]
 

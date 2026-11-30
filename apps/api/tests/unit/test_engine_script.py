@@ -550,6 +550,17 @@ def test_empty_sources_raise_before_spending_a_call():
     assert client_cls.return_value.models.generate_content.call_count == 0
 
 
+def test_oversized_sources_raise_before_spending_a_call(monkeypatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "ENGINE_MAX_SOURCE_CHARS", 100)
+    with use_gemini(load_fixture("short_form")) as client_cls:
+        with pytest.raises(EngineError, match="at most 100"):
+            generate_script(["x" * 101], ConversationConfig())
+
+    assert client_cls.return_value.models.generate_content.call_count == 0
+
+
 # --------------------------------------------------------------------------
 # Prompts ship in-repo
 # --------------------------------------------------------------------------

@@ -1,0 +1,72 @@
+"""Bill a finished generation's audio minutes (pricing review, 2026-11-30).
+
+The API holds an estimate on the episode (``episodes.reserved_minutes``) when a
+generation starts; this bills the real length once the audio exists. Clearing
+the hold and adding to the period's ``minutes_used`` happen in one transaction,
+and the hold is cleared only if it is still there, so a retried or redelivered
+task bills an episode once.
+
+The worker's database role bypasses RLS (migration 020), so no tenant context
+is needed here.
+"""
+
+import logging
+import uuid as uuid_module
+from typing import Optional
+
+from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from src.database import SyncSessionLocal
+from src.models.billing_usage import BillingUsage
+from src.models.episode import Episode
+from src.services.usage_service import _current_period_dates
+from src.utils.datetime_utils import utcnow
+from src.utils.pricing import billable_minutes_for_duration
+
+logger = logging.getLogger(__name__)
+
+
+def bill_generation_minutes(
+	episode_id: str, duration_seconds: float, provider: Optional[str]
+) -> int:
+	"""Bill the episode's audio minutes once; return the minutes billed (0 if already)."""
+	minutes = billable_minutes_for_duration(duration_seconds, provider)
+	with SyncSessionLocal() as db:
+		owner = db.execute(
+			update(Episode)
+			.where(
+				Episode.id == uuid_module.UUID(episode_id),
+				Episode.reserved_minutes.is_not(None),
+			)
+			.values(reserved_minutes=None)
+			.returning(Episode.user_id, Episode.tenant_id)
+		).first()
+		if owner is None:
+			# Billed by an earlier attempt, or started before minute metering.
+			db.rollback()
+			return 0
+		period_start, period_end = _current_period_dates()
+		db.execute(
+			pg_insert(BillingUsage)
+			.values(
+				user_id=owner.user_id,
+				tenant_id=owner.tenant_id,
+				period_start=period_start,
+				period_end=period_end,
+				minutes_used=minutes,
+			)
+			.on_conflict_do_update(
+				index_elements=["user_id", "period_start"],
+				set_={
+					"minutes_used": BillingUsage.minutes_used + minutes,
+					"updated_at": utcnow(),
+				},
+			)
+		)
+		db.commit()
+	logger.info(
+		"Episode %s: billed %d allowance minutes (%.0fs of %s audio)",
+		episode_id, minutes, duration_seconds, provider,
+	)
+	return minutes

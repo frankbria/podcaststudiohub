@@ -19,7 +19,10 @@ from ..models.project import Project
 from ..models.content_source import ContentSource
 from ..models.user import User
 from ..dependencies import get_current_user
+from ..engine.models import ConversationConfig
+from ..services import usage_service
 from ..services.distribution_plan import plan_platforms
+from ..utils.pricing import estimated_billable_minutes, voice_speed
 from ..tasks.podcast_generation import generate_podcast_task
 from ..tasks.callbacks import on_workflow_failure
 
@@ -55,7 +58,9 @@ async def _load_restartable_episode(db: AsyncSession, episode_id: UUID, tenant_i
         )
         .options(
             joinedload(Episode.template),
+            joinedload(Episode.tts_config),
             joinedload(Episode.project).joinedload(Project.default_template),
+            joinedload(Episode.project).joinedload(Project.default_tts_config),
         )
     )
     episode = result.unique().scalar_one_or_none()
@@ -167,6 +172,58 @@ def _conversation_config(episode: Episode):
     return None
 
 
+def _effective_tts_config(episode: Episode):
+    """The TTS configuration the worker will use: the episode's, else the
+    project default, else none (openai's defaults, ``_load_native_inputs``)."""
+    tts = episode.tts_config
+    if tts is None and episode.project is not None:
+        tts = episode.project.default_tts_config
+    return tts
+
+
+def _tts_provider(episode: Episode) -> str:
+    """The voice provider the worker will use."""
+    tts = _effective_tts_config(episode)
+    return tts.provider if tts is not None else "openai"
+
+
+def _voice_speed(episode: Episode):
+    """The configured speaking-rate multiplier, where the voice applies one."""
+    tts = _effective_tts_config(episode)
+    return voice_speed(tts.provider, tts.config) if tts is not None else None
+
+
+def _billable_minutes(episode: Episode, provider: str) -> int:
+    """Allowance minutes to hold for this episode's run (its script target)."""
+    try:
+        word_count = ConversationConfig.from_template_config(_conversation_config(episode)).word_count
+    except ValueError:
+        # An invalid template fails in the worker before any paid call; hold
+        # the default length meanwhile rather than refusing here.
+        word_count = None
+    return estimated_billable_minutes(word_count, provider, _voice_speed(episode))
+
+
+def _check_source_size(text_content: list) -> None:
+    """400 when the known source text exceeds the engine's limit.
+
+    Checked here, before anything is queued or paid for, for the text the API
+    already has; the engine checks again once pending URLs are fetched.
+    """
+    # The text the worker receives (_task_kwargs joins it), trimmed at the ends
+    # as the engine trims each source; URL sources are checked by the engine.
+    total = len("\n\n".join(text_content).strip())
+    limit = settings.ENGINE_MAX_SOURCE_CHARS
+    if total > limit:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"The sources total {total:,} characters; an episode can use at most "
+                f"{limit:,}. Remove a source or split it across episodes."
+            ),
+        )
+
+
 def _distribution_enabled(requested: bool, episode_id: UUID) -> bool:
     """A per-request flag is only honoured when the feature is globally enabled.
 
@@ -210,8 +267,11 @@ def _task_kwargs(episode: Episode, urls: list, text_content: list, platforms: di
     return kwargs
 
 
-async def _enqueue_generation(db: AsyncSession, episode: Episode, task_kwargs: dict) -> str:
-    """Mark the episode queued, dispatch the task, and return its id (or 503)."""
+async def _enqueue_generation(
+    db: AsyncSession, episode: Episode, task_kwargs: dict, user: User, minutes: int
+) -> str:
+    """Hold the plan minutes, mark the episode queued, dispatch the task, and
+    return its id (402 over the plan, 503 when the queue is down)."""
     # Commit 'queued' BEFORE dispatch so the worker's #295 idempotency guard never
     # observes the pre-regeneration status (e.g. 'complete') and skip a legitimate
     # run. The task id is pre-generated and passed to apply_async so the status can
@@ -234,6 +294,17 @@ async def _enqueue_generation(db: AsyncSession, episode: Episode, task_kwargs: d
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Generation already in progress for this episode (status: {current_status}).",
         )
+
+    # Held in the same transaction as 'queued', under a lock on the user's
+    # usage row, so concurrent starts cannot overrun the plan (402 when over).
+    prior_reserved = episode.reserved_minutes
+    folded = await usage_service.reserve_generation_minutes(
+        db, user.id, user.tenant_id, episode, minutes
+    )
+    if folded:
+        # The previous run's unbilled hold is now recorded as usage; never
+        # restore it as a hold too.
+        prior_reserved = None
 
     new_task_id = str(uuid4())
     episode.generation_status = "queued"
@@ -265,6 +336,7 @@ async def _enqueue_generation(db: AsyncSession, episode: Episode, task_kwargs: d
         logger.error("Failed to enqueue generation for episode %s: %s", episode.id, exc)
         episode.generation_status = prior_status
         episode.generation_progress = prior_progress
+        episode.reserved_minutes = prior_reserved
         episode.task_started_at = None
         await db.commit()
         raise HTTPException(
@@ -295,6 +367,9 @@ async def generate_podcast(
     """
     episode = await _load_restartable_episode(db, episode_id, current_user.tenant_id)
     urls, text_content = await _collect_generation_inputs(db, episode_id)
+    _check_source_size(text_content)
+    provider = _tts_provider(episode)
+    await usage_service.check_tts_provider(db, current_user.id, provider)
     use_distribution, platforms, distribution_warnings = await _distribution_plan(
         db, episode, current_user.id, enable_distribution
     )
@@ -307,6 +382,8 @@ async def generate_podcast(
             enable_composition=enable_composition and settings.ENABLE_AUDIO_COMPOSITION,
             enable_distribution=use_distribution,
         ),
+        current_user,
+        _billable_minutes(episode, provider),
     )
 
     response = {

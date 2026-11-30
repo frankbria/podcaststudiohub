@@ -79,6 +79,7 @@ async def create_checkout(
 		current_user.tenant_id,
 		checkout_req.tier,
 		checkout_req.return_url,
+		email=current_user.email,
 	)
 	return CheckoutResponse(**result)
 
@@ -105,7 +106,7 @@ async def update_subscription(
 				status_code=status.HTTP_400_BAD_REQUEST,
 				detail="tier is required for upgrade/downgrade actions",
 			)
-		sub = await billing_service.update_subscription_tier(
+		sub = await billing_service.change_subscription_tier(
 			db, current_user.id, current_user.tenant_id, update_req.tier
 		)
 	else:
@@ -140,6 +141,12 @@ async def get_usage(
 	storage_gb = usage_data["storage_bytes"] / (1024 ** 3)
 	storage_limit_gb = get_tier_limit(tier, "storage_gb")
 
+	minutes = {
+		"count": usage_data["minutes_used"],
+		"reserved": usage_data["minutes_reserved"],
+		"limit": usage_data["minutes_limit"],
+		"percent": _pct(usage_data["minutes_used"], usage_data["minutes_limit"]),
+	}
 	episodes = {
 		"count": usage_data["episodes_created"],
 		"limit": usage_data["episodes_limit"],
@@ -162,7 +169,7 @@ async def get_usage(
 
 	return UsageDetailResponse(
 		period=UsagePeriod(start=period_start, end=period_end),
-		usage={"episodes": episodes, "storage": storage, "api_calls": api_calls},
+		usage={"minutes": minutes, "episodes": episodes, "storage": storage, "api_calls": api_calls},
 		overage_charges=OverageCharges(total=overage_total, line_items=[]),
 	)
 

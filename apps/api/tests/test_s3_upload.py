@@ -880,7 +880,7 @@ class TestGeneratePodcastTaskChaining:
             patch("src.tasks.podcast_generation.finalize_episode_generation_task") as mock_finalize,
             patch(
                 "src.tasks.podcast_generation._run_native_engine",
-                autospec=True, return_value=(mock_audio_path, None),
+                autospec=True, return_value=(mock_audio_path, None, "openai"),
             ),
             patch("src.tasks.podcast_generation.os.path.getsize", return_value=1000),
             patch("src.tasks.podcast_generation.AudioSegment") as mock_audio_cls,
@@ -912,7 +912,7 @@ class TestGeneratePodcastTaskChaining:
             patch("src.tasks.podcast_generation.finalize_episode_generation_task") as mock_finalize,
             patch(
                 "src.tasks.podcast_generation._run_native_engine",
-                autospec=True, return_value=(mock_audio_path, None),
+                autospec=True, return_value=(mock_audio_path, None, "openai"),
             ),
             patch("src.tasks.podcast_generation.os.path.getsize", return_value=1000),
             patch("src.tasks.podcast_generation.AudioSegment") as mock_audio_cls,

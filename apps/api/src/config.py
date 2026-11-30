@@ -83,6 +83,12 @@ class Settings(BaseSettings):
     # Stripe billing (both required to enable billing; see billing_service)
     STRIPE_SECRET_KEY: Optional[str] = None
     STRIPE_WEBHOOK_SECRET: Optional[str] = None
+    # Recurring Stripe Price ids, one per self-serve plan (src/utils/pricing.py).
+    # Checkout charges these, and webhooks map them back to a tier, so the
+    # amount lives in Stripe alone. Live Pro is price_1UhY42IT5ze7p2kgqkqOdYeT
+    # ($49/month); sandbox Pro is price_1UYXE8IQJlgBsDUatCkHjAMl.
+    STRIPE_PRICE_CREATOR_MONTHLY: Optional[str] = None
+    STRIPE_PRICE_PRO_MONTHLY: Optional[str] = None
 
     # Celery
     CELERY_BROKER_URL: Optional[str] = None
@@ -187,6 +193,10 @@ class Settings(BaseSettings):
     # a single episode can make.
     ENGINE_MAX_CHUNKS: int = 8
     ENGINE_MIN_CHUNK_CHARS: int = 600
+    # Upper bound on an episode's combined source text, checked before any paid
+    # call. About 100k tokens (~$0.15 of Gemini input per call); without it one
+    # huge paste or page went into a single script call, billed again on retry.
+    ENGINE_MAX_SOURCE_CHARS: int = 400_000
     OPENAI_API_TIMEOUT: int = 120  # Timeout in seconds for OpenAI API calls
 
     # In-repo TTS layer (src/engine/tts, issue #542). Not on the live path

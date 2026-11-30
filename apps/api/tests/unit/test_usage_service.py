@@ -7,7 +7,7 @@ Tests cover:
 - check_episode_limit: free tier under/at limit, enterprise unlimited
 - check_api_limit: under limit returns True, at limit returns False
 - get_usage_summary: structure and fields present
-- calculate_overage_cost: no usage, episode overage, storage overage
+- calculate_overage_cost: no usage, episodes never billed as overage, storage overage
 """
 import os
 
@@ -36,9 +36,10 @@ def _mock_db():
 	return db
 
 
-def _make_usage(episodes_created=0, api_calls=0, storage_bytes=0):
+def _make_usage(episodes_created=0, api_calls=0, storage_bytes=0, minutes_used=0):
 	"""Return a MagicMock that looks like a BillingUsage record."""
 	usage = MagicMock()
+	usage.minutes_used = minutes_used
 	usage.episodes_created = episodes_created
 	usage.api_calls = api_calls
 	usage.storage_bytes = storage_bytes
@@ -117,7 +118,7 @@ class TestGetUserTier:
 class TestCheckEpisodeLimit:
 	@pytest.mark.asyncio
 	async def test_free_tier_under_limit_returns_true(self):
-		"""Free tier has 5 episodes/month limit; 3 created → allowed."""
+		"""Free tier allows 10 draft episodes/month; 3 created → allowed."""
 		from src.services.usage_service import check_episode_limit
 		db = _mock_db()
 
@@ -132,13 +133,13 @@ class TestCheckEpisodeLimit:
 
 	@pytest.mark.asyncio
 	async def test_free_tier_at_limit_returns_false(self):
-		"""Free tier has 5 episodes/month limit; 5 created → denied."""
+		"""Free tier allows 10 draft episodes/month; 10 created → denied."""
 		from src.services.usage_service import check_episode_limit
 		db = _mock_db()
 
 		results = [
 			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_subscription("free"))),
-			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_usage(episodes_created=5))),
+			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_usage(episodes_created=10))),
 		]
 		db.execute.side_effect = results
 
@@ -240,11 +241,15 @@ class TestGetUsageSummary:
 			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_subscription("free"))),
 			MagicMock(),  # ON CONFLICT DO NOTHING insert
 			MagicMock(scalar_one=MagicMock(return_value=usage)),
+			MagicMock(scalar_one=MagicMock(return_value=0)),  # minutes held in flight
 		]
 		db.execute.side_effect = results
 
 		summary = await get_usage_summary(db, uuid4(), uuid4())
 
+		assert "minutes_used" in summary
+		assert "minutes_reserved" in summary
+		assert "minutes_limit" in summary
 		assert "episodes_created" in summary
 		assert "episodes_limit" in summary
 		assert "storage_bytes" in summary
@@ -261,12 +266,14 @@ class TestGetUsageSummary:
 			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_subscription("free"))),
 			MagicMock(),  # ON CONFLICT DO NOTHING insert
 			MagicMock(scalar_one=MagicMock(return_value=usage)),
+			MagicMock(scalar_one=MagicMock(return_value=0)),  # minutes held in flight
 		]
 		db.execute.side_effect = results
 
 		summary = await get_usage_summary(db, uuid4(), uuid4())
 
-		assert summary["episodes_limit"] == 5
+		assert summary["minutes_limit"] == 20
+		assert summary["episodes_limit"] == 10
 		assert summary["api_calls_limit"] == 3000
 
 
@@ -293,8 +300,9 @@ class TestCalculateOverageCost:
 		assert cost == Decimal("0")
 
 	@pytest.mark.asyncio
-	async def test_episode_overage_produces_positive_cost(self):
-		"""10 episodes over limit of 5 → positive cost."""
+	async def test_episodes_are_never_billed_as_overage(self):
+		"""Plans are metered in minutes, which are a hard cap: episodes over
+		the draft limit add nothing to the bill."""
 		from src.services.usage_service import calculate_overage_cost
 		db = _mock_db()
 		today = date.today()
@@ -309,9 +317,7 @@ class TestCalculateOverageCost:
 		cost = await calculate_overage_cost(
 			db, uuid4(), today.replace(day=1), today
 		)
-		# 5 episodes over limit × $2.00/episode = $10.00
-		assert cost > Decimal("0")
-		assert cost == Decimal("10.00")
+		assert cost == Decimal("0")
 
 	@pytest.mark.asyncio
 	async def test_storage_overage_produces_positive_cost(self):
@@ -352,3 +358,32 @@ class TestCalculateOverageCost:
 			db, uuid4(), today.replace(day=1), today
 		)
 		assert cost == Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# reserve_generation_minutes
+# ---------------------------------------------------------------------------
+
+class TestReserveGenerationMinutes:
+	@pytest.mark.asyncio
+	async def test_decides_the_month_once(self, monkeypatch):
+		"""A month rolling over mid-reservation must not make the usage-row
+		insert and its locked re-select look at different months."""
+		from src.services import usage_service
+		periods = MagicMock(side_effect=[(date(2026, 11, 1), date(2026, 12, 1))])
+		monkeypatch.setattr(usage_service, "_current_period_dates", periods)
+		db = _mock_db()
+		usage = _make_usage(minutes_used=0)
+		db.execute.side_effect = [
+			MagicMock(),  # ON CONFLICT DO NOTHING insert
+			MagicMock(scalar_one=MagicMock(return_value=usage)),  # locked re-select
+			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_subscription("free"))),
+			MagicMock(scalar_one=MagicMock(return_value=0)),  # minutes held in flight
+		]
+		episode = MagicMock(reserved_minutes=None, generation_status="draft", task_started_at=None)
+
+		folded = await usage_service.reserve_generation_minutes(db, uuid4(), uuid4(), episode, 14)
+
+		assert folded == 0
+		assert episode.reserved_minutes == 14
+		periods.assert_called_once()

@@ -6,6 +6,8 @@ Covers issue #204: file/PDF sources must be pre-extracted into ``text`` (podcast
 ``text_content``, and the task must never be dispatched with ``file_paths``.
 """
 
+import contextlib
+
 import pytest
 from typing import Any
 from uuid import uuid4
@@ -27,6 +29,23 @@ def _mock_http_200() -> AsyncMock:
     mock_client.__aexit__ = AsyncMock(return_value=None)
     mock_client.head = AsyncMock(return_value=mock_response)
     return mock_client
+
+
+@contextlib.contextmanager
+def _stub_plan_checks(reserved=None):
+    """Stub the plan checks for tests that drive generate_podcast with a mocked
+    session (their db.execute side effects cover only the episode reads).
+    ``reserved`` is written to the episode as the real hold would be."""
+    async def _reserve(db, user_id, tenant_id, episode, minutes):
+        episode.reserved_minutes = reserved if reserved is not None else minutes
+
+    with patch(
+        "src.routers.generation.usage_service.check_tts_provider", new=AsyncMock()
+    ), patch(
+        "src.routers.generation.usage_service.reserve_generation_minutes",
+        new=AsyncMock(side_effect=_reserve),
+    ) as reserve:
+        yield reserve
 
 
 @pytest.fixture
@@ -209,6 +228,11 @@ async def test_generate_forwards_conversation_config(client, episode_project_and
         "creativity": 0.7,
     }
     template_id = await _create_template(client, headers, template_cfg)
+    # ElevenLabs voices are a paid-plan feature; this account is on Pro.
+    upgrade = await client.patch(
+        "/billing/subscription", headers=headers, json={"action": "upgrade", "tier": "pro"}
+    )
+    assert upgrade.status_code == 200, upgrade.text
     tts_id = await _create_tts_config(client, headers, "elevenlabs", ELEVENLABS_TTS_CONFIG)
     upd = await client.put(
         f"/episodes/{episode_id}",
@@ -366,7 +390,9 @@ async def test_generate_allowed_from_restartable_status(restartable_status):
     episode.generation_status = restartable_status
     # No template/project config -> conversation_config stays unset.
     episode.template = None
+    episode.tts_config = None
     episode.project = None
+    episode.reserved_minutes = None
 
     source = MagicMock()
     source.source_type = "text"
@@ -386,7 +412,8 @@ async def test_generate_allowed_from_restartable_status(restartable_status):
     current_user = MagicMock()
     current_user.tenant_id = uuid4()
 
-    with patch("src.routers.generation.generate_podcast_task.apply_async") as mock_delay:
+    with patch("src.routers.generation.generate_podcast_task.apply_async") as mock_delay, \
+            _stub_plan_checks() as reserve:
         mock_delay.return_value = MagicMock(id="task-restart")
         result = await generate_podcast(
             episode_id=uuid4(),
@@ -411,6 +438,8 @@ async def test_generate_allowed_from_restartable_status(restartable_status):
     dispatched_task_id = mock_delay.call_args.kwargs["task_id"]
     assert dispatched_task_id == result["task_id"]
     assert episode.generation_progress["celery_task_id"] == dispatched_task_id
+    # The default episode (2000 words, openai voices) holds 14 plan minutes.
+    assert reserve.await_args.args[-1] == 14
 
 
 @pytest.mark.asyncio
@@ -425,6 +454,7 @@ async def test_generate_enqueue_failure_restores_prior_status():
     episode.tts_config = None
     episode.template = None
     episode.project = None
+    episode.reserved_minutes = None
 
     source = MagicMock()
     source.source_type = "text"
@@ -444,7 +474,8 @@ async def test_generate_enqueue_failure_restores_prior_status():
     current_user = MagicMock()
     current_user.tenant_id = uuid4()
 
-    with patch("src.routers.generation.generate_podcast_task.apply_async") as mock_delay:
+    with patch("src.routers.generation.generate_podcast_task.apply_async") as mock_delay, \
+            _stub_plan_checks(reserved=14):
         mock_delay.side_effect = ConnectionError("broker down")
         with pytest.raises(HTTPException) as exc_info:
             await generate_podcast(
@@ -459,6 +490,8 @@ async def test_generate_enqueue_failure_restores_prior_status():
     # Prior 'complete' restored: still-valid audio stays downloadable and retryable.
     assert episode.generation_status == "complete"
     assert episode.task_started_at is None
+    # Nothing ran, so the plan-minute hold is released too.
+    assert episode.reserved_minutes is None
 
 
 @pytest.mark.parametrize(

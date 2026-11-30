@@ -26,6 +26,9 @@ class BillingUsage(Base):
 
 	# Usage metrics
 	episodes_created = Column(Integer, default=0, nullable=False)
+	# Allowance minutes billed this period (premium voices count several per
+	# audio minute; see src/utils/pricing.py).
+	minutes_used = Column(Integer, default=0, nullable=False)
 	api_calls = Column(Integer, default=0, nullable=False)
 	storage_bytes = Column(BigInteger, default=0, nullable=False)
 	compute_hours = Column(Float, default=0, nullable=False)

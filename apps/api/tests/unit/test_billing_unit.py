@@ -23,11 +23,20 @@ from tests.unit.conftest import _register_user
 class TestPricingConfig:
 	def test_free_tier_episodes_limit(self):
 		from src.utils.pricing import get_tier_limit
-		assert get_tier_limit("free", "episodes_per_month") == 5
+		assert get_tier_limit("free", "episodes_per_month") == 10
 
 	def test_pro_tier_episodes_limit(self):
 		from src.utils.pricing import get_tier_limit
-		assert get_tier_limit("pro", "episodes_per_month") == 100
+		assert get_tier_limit("pro", "episodes_per_month") == 300
+
+	def test_minutes_per_tier(self):
+		from src.utils.pricing import PRICING_TIERS, get_tier_limit
+		assert get_tier_limit("free", "minutes_per_month") == 20
+		assert get_tier_limit("creator", "minutes_per_month") == 200
+		assert get_tier_limit("pro", "minutes_per_month") == 500
+		assert get_tier_limit("enterprise", "minutes_per_month") is None
+		assert PRICING_TIERS["creator"]["price_monthly"] == 25
+		assert PRICING_TIERS["pro"]["price_monthly"] == 49
 
 	def test_enterprise_tier_episodes_unlimited(self):
 		from src.utils.pricing import get_tier_limit, is_unlimited
@@ -62,10 +71,55 @@ class TestPricingConfig:
 
 	def test_overage_pricing_defined(self):
 		from src.utils.pricing import OVERAGE_PRICING
-		assert "cost_per_episode_over_limit" in OVERAGE_PRICING
-		assert "cost_per_gb_per_month" in OVERAGE_PRICING
-		assert OVERAGE_PRICING["cost_per_episode_over_limit"] == 2.00
+		# Minutes are a hard cap, so storage is the only metered overage.
+		assert "cost_per_episode_over_limit" not in OVERAGE_PRICING
 		assert OVERAGE_PRICING["cost_per_gb_per_month"] == 0.50
+
+
+class TestMinutePricing:
+	def test_free_tier_has_standard_voices_only(self):
+		from src.utils.pricing import is_tts_provider_allowed
+		for provider in ("openai", "gemini", "gemini_multi", "edge"):
+			assert is_tts_provider_allowed("free", provider)
+		assert not is_tts_provider_allowed("free", "elevenlabs")
+		# "google" was never an engine provider (the old list's mismatch).
+		assert not is_tts_provider_allowed("free", "google")
+
+	def test_paid_tiers_include_elevenlabs(self):
+		from src.utils.pricing import is_tts_provider_allowed
+		for tier in ("creator", "pro", "enterprise"):
+			assert is_tts_provider_allowed(tier, "elevenlabs")
+
+	def test_unknown_tier_gets_free_voices(self):
+		from src.utils.pricing import is_tts_provider_allowed
+		assert not is_tts_provider_allowed("mystery", "elevenlabs")
+
+	def test_estimate_from_word_count(self):
+		from src.utils.pricing import estimated_billable_minutes
+		# 2000 words at 150 wpm = 13.3 → 14 minutes; ElevenLabs counts 4x.
+		assert estimated_billable_minutes(2000, "openai") == 14
+		assert estimated_billable_minutes(2000, "elevenlabs") == 56
+		assert estimated_billable_minutes(None, "gemini") == 14  # engine default
+		assert estimated_billable_minutes(100, "edge") == 1
+
+	def test_estimate_follows_the_voice_speed(self):
+		from src.utils.pricing import estimated_billable_minutes
+		# The slowest allowed voice says 2000 words in 4x the time.
+		assert estimated_billable_minutes(2000, "openai", 0.25) == 54
+		assert estimated_billable_minutes(2000, "openai", 2.0) == 7
+		# Out-of-range or unreadable speeds fall back to the nearest bound / 1.0.
+		assert estimated_billable_minutes(2000, "openai", 0.01) == 54
+		assert estimated_billable_minutes(2000, "openai", "fast") == 14
+		assert estimated_billable_minutes(2000, "openai", "NaN") == 14
+		assert estimated_billable_minutes(2000, "openai", float("inf")) == 14
+
+	def test_billing_from_duration(self):
+		from src.utils.pricing import billable_minutes_for_duration
+		assert billable_minutes_for_duration(60.0, "openai") == 1
+		assert billable_minutes_for_duration(61.0, "openai") == 2
+		assert billable_minutes_for_duration(800.0, "elevenlabs") == 56
+		# A zero-length file still counts as one started minute.
+		assert billable_minutes_for_duration(0.0, "gemini") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -209,9 +263,15 @@ def _enable_stripe(
 	class _SigError(Exception):
 		pass
 
+	def _retrieve(subscription_id):
+		# Stripe's current state: by default, what the event itself says.
+		event = bs._as_dict(getattr(construct_event, "return_value", None)) or {}
+		return (event.get("data") or {}).get("object") or {}
+
 	fake = types.SimpleNamespace()
 	fake.Webhook = types.SimpleNamespace(construct_event=construct_event)
 	fake.error = types.SimpleNamespace(SignatureVerificationError=_SigError)
+	fake.Subscription = types.SimpleNamespace(retrieve=MagicMock(side_effect=_retrieve))
 	monkeypatch.setattr(bs, "_STRIPE_AVAILABLE", True)
 	monkeypatch.setattr(bs, "_stripe_module", fake)
 	monkeypatch.setattr(bs, "_get_stripe_key", lambda: "fake-stripe-key")
@@ -344,19 +404,38 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 	Stripe-enabled branch (lines otherwise unreachable in mock mode).
 	"""
 	import src.services.billing_service as bs
+	from src.config import settings
+
+	class FakeStripeError(Exception):
+		pass
 
 	fake_customer = types.SimpleNamespace(id="cus_fake123")
 	fake_session = types.SimpleNamespace(url="https://checkout.stripe.com/session/test")
 	fake = types.SimpleNamespace(
 		api_key=None,
-		Customer=types.SimpleNamespace(create=lambda **kwargs: fake_customer),
+		error=types.SimpleNamespace(StripeError=FakeStripeError),
+		Customer=types.SimpleNamespace(create=MagicMock(return_value=fake_customer)),
 		checkout=types.SimpleNamespace(
-			Session=types.SimpleNamespace(create=lambda **kwargs: fake_session)
+			Session=types.SimpleNamespace(
+				create=MagicMock(return_value=fake_session),
+				list=MagicMock(return_value={"data": []}),
+				expire=MagicMock(),
+				retrieve=MagicMock(return_value={"status": "complete"}),
+			)
+		),
+		Subscription=types.SimpleNamespace(
+			modify=MagicMock(),
+			cancel=MagicMock(),
+			retrieve=MagicMock(return_value={"items": {"data": [{"id": "si_1"}]}}),
+			list=MagicMock(return_value={"data": []}),
 		),
 	)
 	monkeypatch.setattr(bs, "_STRIPE_AVAILABLE", True)
 	monkeypatch.setattr(bs, "_stripe_module", fake)
 	monkeypatch.setattr(bs, "_get_stripe_key", lambda: "fake-stripe-key")
+	monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_creator_test", raising=False)
+	monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", "price_pro_test", raising=False)
+	monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", "whsec_test", raising=False)
 	return bs
 
 
@@ -578,3 +657,862 @@ class TestProcessWebhookDispatchesToHandlers:
 		assert result["event_type"] == "customer.subscription.deleted"
 		await test_db.refresh(sub)
 		assert sub.status == SubscriptionStatus.CANCELED
+
+
+# ---------------------------------------------------------------------------
+# Stripe prices: checkout charges the configured Price, webhooks map it back
+# ---------------------------------------------------------------------------
+
+
+async def _paid_user(test_db, client, bs, customer="cus_paid", subscription="sub_paid", tier="pro"):
+	user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+	tenant_id = uuid4()
+	arm_tenant_context(test_db, str(tenant_id))
+	sub = await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+	if tier:
+		await bs.update_subscription_tier(test_db, user_id, tenant_id, tier)
+	sub.stripe_customer_id = customer
+	sub.stripe_subscription_id = subscription
+	await test_db.commit()
+	return user_id, tenant_id, sub
+
+
+class TestPriceMapping:
+	def test_price_and_tier_round_trip(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		assert bs.price_id_for_tier("creator") == "price_creator_test"
+		assert bs.price_id_for_tier("pro") == "price_pro_test"
+		assert bs.price_id_for_tier("enterprise") is None
+		assert bs.tier_for_price_id("price_pro_test") == "pro"
+		assert bs.tier_for_price_id("price_creator_test") == "creator"
+		assert bs.tier_for_price_id("price_old_29") is None
+		assert bs.tier_for_price_id(None) is None
+
+	def test_unset_price_maps_to_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		import src.services.billing_service as bs
+		from src.config import settings
+		monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", None, raising=False)
+		assert bs.price_id_for_tier("creator") is None
+		assert bs.tier_for_price_id("") is None
+
+
+class TestCheckoutUsesStripePrice:
+	@pytest.mark.asyncio
+	async def test_charges_the_configured_price_with_the_users_email(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		await bs.create_checkout_session(test_db, user_id, tenant_id, "creator", email="a@example.com")
+
+		bs._stripe_module.Customer.create.assert_called_once()
+		customer_kwargs = bs._stripe_module.Customer.create.call_args.kwargs
+		assert customer_kwargs["email"] == "a@example.com"
+		# A retried or concurrent first checkout gets the same Stripe customer.
+		assert customer_kwargs["idempotency_key"] == f"customer-for-user-{user_id}"
+		kwargs = bs._stripe_module.checkout.Session.create.call_args.kwargs
+		assert kwargs["line_items"] == [{"price": "price_creator_test", "quantity": 1}]
+		assert kwargs["subscription_data"]["metadata"]["tier"] == "creator"
+		assert kwargs["client_reference_id"] == str(user_id)
+		assert kwargs["success_url"].startswith("http")
+		assert "price_data" not in str(kwargs)
+
+	@pytest.mark.asyncio
+	async def test_unconfigured_price_is_503(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		from src.config import settings
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", None, raising=False)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "creator")
+		assert exc.value.status_code == 503
+		bs._stripe_module.checkout.Session.create.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_second_checkout_with_a_live_subscription_is_409(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_twice", "sub_twice")
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "creator")
+		assert exc.value.status_code == 409
+
+	@pytest.mark.asyncio
+	async def test_return_url_must_be_our_site(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		from src.config import settings
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro", "https://evil.example/x")
+		assert exc.value.status_code == 400
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro", "http://[::1")
+		assert exc.value.status_code == 400
+
+		ok = settings.FRONTEND_URL.rstrip("/") + "/done"
+		await bs.create_checkout_session(test_db, user_id, tenant_id, "pro", ok)
+		assert bs._stripe_module.checkout.Session.create.call_args.kwargs["success_url"] == ok
+
+
+	@pytest.mark.asyncio
+	async def test_open_checkout_sessions_are_expired_first(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Two open sessions could both be paid before the first webhook lands,
+		starting two subscriptions; only the newest stays payable."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		sessions = bs._stripe_module.checkout.Session
+		sessions.list.return_value = {"data": [{"id": "cs_old_1"}, {"id": "cs_old_2"}]}
+		order = MagicMock()
+		order.attach_mock(sessions.expire, "expire")
+		order.attach_mock(sessions.create, "create")
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		sessions.list.assert_called_once_with(customer="cus_fake123", status="open", limit=100)
+		assert [c[0] for c in order.mock_calls] == ["expire", "expire", "create"]
+		assert [c.args for c in sessions.expire.call_args_list] == [("cs_old_1",), ("cs_old_2",)]
+
+
+	@pytest.mark.asyncio
+	async def test_a_subscription_stripe_has_but_we_have_not_seen_is_409(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A checkout just completed exists in Stripe before its webhook
+		updates our record; a second checkout then must not start."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.list.return_value = {
+			"data": [{"id": "sub_old", "status": "canceled"}, {"id": "sub_new", "status": "active"}]
+		}
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_lag", None, tier=None)
+		user_id, tenant_id = sub.user_id, sub.tenant_id
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.list.assert_called_once_with(
+			customer="cus_lag", status="all", limit=100
+		)
+		bs._stripe_module.checkout.Session.create.assert_not_called()
+
+
+class TestChangeSubscriptionTier:
+	@pytest.mark.asyncio
+	async def test_without_stripe_dev_sets_the_plan(self, test_db, client) -> None:
+		import src.services.billing_service as bs
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_without_stripe_production_refuses(
+		self, test_db, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		import src.services.billing_service as bs
+		from src.config import settings
+		monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, uuid4(), uuid4(), "pro")
+		assert exc.value.status_code == 503
+
+	@pytest.mark.asyncio
+	async def test_unknown_tier_is_400(self, test_db) -> None:
+		import src.services.billing_service as bs
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, uuid4(), uuid4(), "gold")
+		assert exc.value.status_code == 400
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_a_free_user_must_check_out(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+		assert exc.value.status_code == 409
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "free")
+		assert sub.tier == "free"
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_enterprise_is_sales_only(
+		self, test_db, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, uuid4(), uuid4(), "enterprise")
+		assert exc.value.status_code == 400
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_an_upgrade_is_charged_before_it_is_granted(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_swap", "sub_swap", "creator")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		bs._stripe_module.Subscription.modify.assert_called_once()
+		args, kwargs = bs._stripe_module.Subscription.modify.call_args
+		assert args == ("sub_swap",)
+		assert kwargs["items"] == [{"id": "si_1", "price": "price_pro_test"}]
+		# Invoice the difference now; Stripe leaves the subscription unchanged
+		# if that payment fails.
+		assert kwargs["proration_behavior"] == "always_invoice"
+		assert kwargs["payment_behavior"] == "error_if_incomplete"
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_a_declined_upgrade_is_402_and_keeps_the_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_decl", "sub_decl", "creator")
+		bs._stripe_module.Subscription.modify.side_effect = bs._stripe_module.error.StripeError("card_declined")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 402
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_a_downgrade_credits_the_next_invoice(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_dg", "sub_dg", "pro")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		kwargs = bs._stripe_module.Subscription.modify.call_args.kwargs
+		assert kwargs["proration_behavior"] == "create_prorations"
+		assert "payment_behavior" not in kwargs
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_moving_to_free_cancels_at_period_end(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_down", "sub_down")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "free")
+
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_down", cancel_at_period_end=True)
+		assert sub.auto_renew is False
+		assert sub.tier == "pro"  # paid through the period; the webhook ends it
+
+
+class TestRoundFourGuards:
+	"""Third-party review, round 4 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_a_plan_change_records_the_price_stripe_charges(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""The configured Price, not our catalog, is what the customer pays."""
+		from decimal import Decimal
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {
+			"items": {"data": [{"price": {"id": "price_pro_test", "unit_amount": 5900}}]}
+		}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_amt", "sub_amt", "creator")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert sub.price_monthly == Decimal("59")
+
+	@pytest.mark.asyncio
+	async def test_a_plan_change_without_a_stripe_amount_uses_the_catalog(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		from decimal import Decimal
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {"items": {"data": []}}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_cat", "sub_cat", "creator")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert sub.price_monthly == Decimal("49")
+
+	@pytest.mark.asyncio
+	async def test_a_failed_checkout_does_not_keep_a_half_made_customer(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""The new customer id is saved with the session, not before it, so
+		the row stays locked across the whole checkout."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.checkout.Session.create.side_effect = RuntimeError("stripe down")
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+		await test_db.commit()
+		commits = []
+		real_commit = test_db.commit
+
+		async def _commit():
+			commits.append("commit")
+			await real_commit()
+
+		monkeypatch.setattr(test_db, "commit", _commit)
+
+		with pytest.raises(RuntimeError):
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		# Nothing committed: the request's rollback drops the customer id, and
+		# the idempotency key hands back the same customer on the next try.
+		assert commits == []
+
+	@pytest.mark.asyncio
+	async def test_a_webhook_locks_the_row_before_reading_stripe(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Two deliveries for one customer apply one after the other, each
+		with the state Stripe has once it holds the lock."""
+		construct_event = MagicMock(return_value={
+			"type": "customer.subscription.updated",
+			"data": {"object": {"id": "sub_lock", "customer": "cus_lock", "status": "active"}},
+		})
+		bs, _ = _enable_stripe(monkeypatch, construct_event)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		sub = await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+		sub.stripe_customer_id = "cus_lock"
+		await test_db.commit()
+
+		order = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				order.append("lock")
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+		retrieve = bs._stripe_module.Subscription.retrieve
+		inner = retrieve.side_effect
+		retrieve.side_effect = lambda sid: order.append("retrieve") or inner(sid)
+
+		await bs.process_webhook(test_db, b"{}", "sig", "whsec_test")
+
+		assert order[:2] == ["lock", "retrieve"]
+
+
+class TestRoundFiveGuards:
+	"""Third-party review, round 5 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_an_upgrade_is_judged_from_stripes_plan_not_ours(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Stripe already moved the user to Creator; our record still says
+		Pro. Asking for Pro again is an upgrade and is charged first."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_creator_test"}}]}
+		}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_lagup", "sub_lagup", "pro")
+
+		await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		kwargs = bs._stripe_module.Subscription.modify.call_args.kwargs
+		assert kwargs["proration_behavior"] == "always_invoice"
+		assert kwargs["payment_behavior"] == "error_if_incomplete"
+
+	@pytest.mark.asyncio
+	async def test_open_sessions_close_before_the_live_subscription_check(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A session paid while we look would otherwise slip past both checks."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		stripe = bs._stripe_module
+		stripe.checkout.Session.list.return_value = {"data": [{"id": "cs_old"}]}
+		order = MagicMock()
+		order.attach_mock(stripe.checkout.Session.expire, "expire")
+		order.attach_mock(stripe.Subscription.list, "subscriptions")
+		order.attach_mock(stripe.checkout.Session.create, "create")
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert [c[0] for c in order.mock_calls] == ["expire", "subscriptions", "create"]
+
+	@pytest.mark.asyncio
+	async def test_a_session_paid_during_expiry_is_caught_as_a_live_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		stripe = bs._stripe_module
+		stripe.checkout.Session.list.return_value = {"data": [{"id": "cs_paid"}]}
+		stripe.checkout.Session.expire.side_effect = stripe.error.StripeError("session is complete")
+		stripe.Subscription.list.return_value = {"data": [{"id": "sub_just_paid", "status": "active"}]}
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 409
+		stripe.checkout.Session.create.assert_not_called()
+
+
+class TestRoundSixGuards:
+	"""Third-party review, round 6 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_an_unpaid_subscription_cannot_change_plans(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "unpaid",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_unpaid", "sub_unpaid", "creator")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 402
+		bs._stripe_module.Subscription.modify.assert_not_called()
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_a_change_stripe_leaves_unpaid_is_not_granted(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {"status": "unpaid", "items": {"data": []}}
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_after", "sub_after", "pro")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert exc.value.status_code == 402
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_a_session_that_stays_open_after_a_failed_expiry_stops_checkout(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A transient error must not leave the old session payable beside a new one."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		stripe = bs._stripe_module
+		stripe.checkout.Session.list.return_value = {"data": [{"id": "cs_still_open"}]}
+		stripe.checkout.Session.expire.side_effect = stripe.error.StripeError("api_connection_error")
+		stripe.checkout.Session.retrieve.return_value = {"status": "open"}
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 503
+		stripe.checkout.Session.create.assert_not_called()
+
+
+class TestRoundSevenGuards:
+	"""Third-party review, round 7 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_a_plan_change_locks_the_subscription_row(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_lockpc", "sub_lockpc", "creator")
+		order = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				order.append("lock")
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+		retrieve = bs._stripe_module.Subscription.retrieve
+		retrieve.side_effect = lambda sid: order.append("retrieve") or retrieve.return_value
+
+		await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert order[:2] == ["lock", "retrieve"]
+
+	@pytest.mark.asyncio
+	async def test_a_zero_dollar_price_is_recorded_as_zero(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		from decimal import Decimal
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {
+			"items": {"data": [{"price": {"id": "price_creator_test", "unit_amount": 0}}]}
+		}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_zero", "sub_zero", "pro")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert sub.price_monthly == Decimal("0")
+
+
+class TestRoundElevenGuards:
+	"""Third-party review, round 11 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_a_paused_subscription_drops_to_free_and_resuming_restores_it(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_pause", "sub_pause", tier="pro")
+		obj = TestWebhookMapsPriceToPlan._sub_obj("cus_pause", "price_pro_test", status="paused")
+		obj["id"] = "sub_pause"
+
+		await bs._handle_subscription_updated(test_db, obj)
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+
+		obj["status"] = "active"
+		await bs._handle_subscription_updated(test_db, obj)
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_a_refused_checkout_session_is_502(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.checkout.Session.create.side_effect = bs._stripe_module.error.StripeError(
+			"No such price"
+		)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 502
+
+
+class TestRoundTwelveGuards:
+	"""Third-party review, round 12 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_checkout_needs_the_webhook_secret(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Without it no subscription webhook lands, so payment would grant nothing."""
+		from src.config import settings
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", None, raising=False)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Customer.create.assert_not_called()
+
+
+class TestCancelCallsStripe:
+	@pytest.mark.asyncio
+	async def test_at_period_end(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c1", "sub_c1")
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=True)
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c1", cancel_at_period_end=True)
+		assert sub.auto_renew is False
+
+	@pytest.mark.asyncio
+	async def test_immediately(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c2", "sub_c2")
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False)
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_c2")
+		assert sub.status == "canceled"
+		assert sub.tier == "free"
+
+
+class TestWebhookMapsPriceToPlan:
+	@staticmethod
+	def _sub_obj(customer, price, status="active", unit_amount=4900, **extra):
+		return {
+			"id": "sub_hook",
+			"customer": customer,
+			"status": status,
+			"cancel_at_period_end": False,
+			"items": {"data": [{
+				"id": "si_hook",
+				"price": {"id": price, "unit_amount": unit_amount},
+				"current_period_start": 1_796_000_000,
+				"current_period_end": 1_798_592_000,
+			}]},
+			**extra,
+		}
+
+	@pytest.mark.asyncio
+	async def test_active_subscription_grants_its_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h1", None, tier=None)
+
+		await bs._handle_subscription_updated(test_db, self._sub_obj("cus_h1", "price_pro_test"))
+
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+		assert str(sub.price_monthly) == "49.00"
+		assert sub.stripe_subscription_id == "sub_hook"
+		assert sub.billing_cycle_end is not None and sub.renewal_date == sub.billing_cycle_end
+		assert sub.auto_renew is True
+
+	@pytest.mark.asyncio
+	async def test_incomplete_first_payment_grants_nothing(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h2", None, tier=None)
+
+		await bs._handle_subscription_updated(
+			test_db, self._sub_obj("cus_h2", "price_pro_test", status="incomplete")
+		)
+
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+		assert sub.status == "past_due"
+
+	@pytest.mark.asyncio
+	async def test_ended_subscription_drops_to_free(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h3", "sub_hook")
+
+		await bs._handle_subscription_updated(
+			test_db, self._sub_obj("cus_h3", "price_pro_test", status="unpaid")
+		)
+
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+		assert sub.price_monthly is None
+
+	@pytest.mark.asyncio
+	async def test_unknown_price_leaves_the_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h4", "sub_hook", tier="creator")
+
+		await bs._handle_subscription_updated(
+			test_db, self._sub_obj("cus_h4", "price_old_29", cancel_at_period_end=True)
+		)
+
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"
+		assert sub.auto_renew is False
+
+	@pytest.mark.asyncio
+	async def test_period_falls_back_to_the_subscription_fields(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h5", None, tier=None)
+		obj = {
+			"id": "sub_old_api", "customer": "cus_h5", "status": "trialing",
+			"current_period_start": 1_796_000_000, "current_period_end": 1_798_592_000,
+			"items": {"data": [{"price": {"id": "price_creator_test", "unit_amount": 2500}}]},
+		}
+
+		await bs._handle_subscription_updated(test_db, obj)
+
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"
+		assert sub.status == "active"
+		assert sub.billing_cycle_start is not None
+
+	@pytest.mark.asyncio
+	async def test_a_second_subscription_does_not_replace_the_live_one(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, caplog
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h7", "sub_first", tier="pro")
+		obj = self._sub_obj("cus_h7", "price_creator_test", unit_amount=2500)
+		obj["id"] = "sub_second"
+
+		await bs._handle_subscription_updated(test_db, obj)
+
+		await test_db.refresh(sub)
+		assert sub.stripe_subscription_id == "sub_first"
+		assert sub.tier == "pro"
+		assert "second paid subscription sub_second" in caplog.text
+
+	@pytest.mark.asyncio
+	async def test_a_replacement_is_applied_when_stripe_says_the_old_one_ended(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""The replacement's event can beat the old subscription's deletion event."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_repl", "sub_old", tier="pro")
+		bs._stripe_module.Subscription.retrieve.side_effect = (
+			lambda sid: {"id": sid, "status": "canceled"} if sid == "sub_old" else {}
+		)
+		obj = self._sub_obj("cus_repl", "price_creator_test", unit_amount=2500)
+		obj["id"] = "sub_new"
+
+		await bs._handle_subscription_updated(test_db, obj)
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_old", "customer": "cus_repl"})
+
+		await test_db.refresh(sub)
+		assert sub.stripe_subscription_id == "sub_new"
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_a_deletion_reads_the_row_under_lock(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_dlock", "sub_dlock", tier="pro")
+		locked = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				locked.append(statement)
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_dlock", "customer": "cus_dlock"})
+
+		assert locked
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+
+	@pytest.mark.asyncio
+	async def test_another_subscription_ending_leaves_the_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h8", "sub_live", tier="pro")
+
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_stray", "customer": "cus_h8"})
+		obj = self._sub_obj("cus_h8", "price_pro_test", status="canceled")
+		obj["id"] = "sub_stray"
+		await bs._handle_subscription_updated(test_db, obj)
+
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+		assert sub.status == "active"
+
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_live", "customer": "cus_h8"})
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_a_late_active_event_does_not_restore_an_ended_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_late", "sub_hook", tier="pro")
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_hook", "customer": "cus_late"})
+
+		await bs._handle_subscription_updated(test_db, self._sub_obj("cus_late", "price_pro_test"))
+
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_after_a_plan_ends_a_new_subscription_is_taken_up(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h9", "sub_old", tier="pro")
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_old", "customer": "cus_h9"})
+		obj = self._sub_obj("cus_h9", "price_creator_test", unit_amount=2500)
+		obj["id"] = "sub_new"
+
+		await bs._handle_subscription_updated(test_db, obj)
+
+		await test_db.refresh(sub)
+		assert sub.stripe_subscription_id == "sub_new"
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_webhook_applies_stripes_current_state_not_the_event(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A late Pro event after a downgrade to Creator must not restore Pro:
+		the subscription is read fresh from Stripe."""
+		stale = {
+			"type": "customer.subscription.updated",
+			"data": {"object": self._sub_obj("cus_fresh", "price_pro_test")},
+		}
+		bs, _ = _enable_stripe(monkeypatch, MagicMock(return_value=stale))
+		from src.config import settings
+		monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_creator_test", raising=False)
+		monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", "price_pro_test", raising=False)
+		bs._stripe_module.Subscription.retrieve = MagicMock(
+			return_value=self._sub_obj("cus_fresh", "price_creator_test", unit_amount=2500)
+		)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_fresh", "sub_hook", tier="creator")
+
+		await bs.process_webhook(test_db, b"{}", "sig", "whsec_test")
+
+		bs._stripe_module.Subscription.retrieve.assert_called_once_with("sub_hook")
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_webhook_accepts_real_stripe_event_objects(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""stripe>=13 events are StripeObjects, not dicts; the handler must
+		convert before reading them."""
+		from stripe import StripeObject
+		event = StripeObject.construct_from({
+			"type": "customer.subscription.created",
+			"data": {"object": self._sub_obj("cus_h6", "price_creator_test", unit_amount=2500)},
+		}, "sk_test")
+		bs, _ = _enable_stripe(monkeypatch, MagicMock(return_value=event))
+		from src.config import settings
+		monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_creator_test", raising=False)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_h6", None, tier=None)
+
+		result = await bs.process_webhook(test_db, b"{}", "sig", "whsec_test")
+
+		assert result["event_type"] == "customer.subscription.created"
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"

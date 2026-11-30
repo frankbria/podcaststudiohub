@@ -311,16 +311,24 @@ async def create_checkout_session(
 		)
 
 	metadata = {"user_id": str(user_id), "tier": tier}
-	session = _stripe_module.checkout.Session.create(  # type: ignore[union-attr]
-		customer=customer_id,
-		mode="subscription",
-		line_items=[{"price": price_id, "quantity": 1}],
-		success_url=return_url or _frontend_url("/?checkout=success"),
-		cancel_url=return_url or _frontend_url("/?checkout=canceled"),
-		client_reference_id=str(user_id),
-		metadata=metadata,
-		subscription_data={"metadata": metadata},
-	)
+	try:
+		session = _stripe_module.checkout.Session.create(  # type: ignore[union-attr]
+			customer=customer_id,
+			mode="subscription",
+			line_items=[{"price": price_id, "quantity": 1}],
+			success_url=return_url or _frontend_url("/?checkout=success"),
+			cancel_url=return_url or _frontend_url("/?checkout=canceled"),
+			client_reference_id=str(user_id),
+			metadata=metadata,
+			subscription_data={"metadata": metadata},
+		)
+	except _stripe_error_class() as exc:
+		# An archived Price, a Stripe outage: ours to fix, not a server crash.
+		logger.error("Stripe refused a %s checkout session for user %s: %s", tier, user_id, exc)
+		raise HTTPException(
+			status_code=status.HTTP_502_BAD_GATEWAY,
+			detail="Checkout couldn't be started just now. Try again in a moment.",
+		) from exc
 	await db.commit()  # saves a new customer id and releases the row lock
 	return {"checkout_url": session.url}
 
@@ -635,7 +643,9 @@ def _from_unix(value: Any) -> Optional[datetime]:
 # keeps it while Stripe retries the card; "incomplete" (first payment not yet
 # made) grants nothing yet.
 _PLAN_GRANTING_STATUSES = ("active", "trialing", "past_due")
-_PLAN_ENDING_STATUSES = ("canceled", "incomplete_expired", "unpaid")
+# "paused" drops to Free too: a paused subscription is not being paid for, and
+# resuming sends an active event whose Price restores the plan.
+_PLAN_ENDING_STATUSES = ("canceled", "incomplete_expired", "unpaid", "paused")
 
 
 def _stripe_subscription_has_ended(subscription_id: Optional[str]) -> bool:

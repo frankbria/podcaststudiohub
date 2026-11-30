@@ -1183,6 +1183,45 @@ class TestRoundSevenGuards:
 		assert sub.price_monthly == Decimal("0")
 
 
+class TestRoundElevenGuards:
+	"""Third-party review, round 11 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_a_paused_subscription_drops_to_free_and_resuming_restores_it(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_pause", "sub_pause", tier="pro")
+		obj = TestWebhookMapsPriceToPlan._sub_obj("cus_pause", "price_pro_test", status="paused")
+		obj["id"] = "sub_pause"
+
+		await bs._handle_subscription_updated(test_db, obj)
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+
+		obj["status"] = "active"
+		await bs._handle_subscription_updated(test_db, obj)
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_a_refused_checkout_session_is_502(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.checkout.Session.create.side_effect = bs._stripe_module.error.StripeError(
+			"No such price"
+		)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 502
+
+
 class TestCancelCallsStripe:
 	@pytest.mark.asyncio
 	async def test_at_period_end(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:

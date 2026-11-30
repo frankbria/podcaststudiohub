@@ -199,8 +199,16 @@ def _expire_open_checkout_sessions(customer_id: str) -> None:
 		try:
 			_stripe_module.checkout.Session.expire(session["id"])  # type: ignore[union-attr]
 		except _stripe_error_class() as exc:
-			# Completed (or expired) since it was listed: no longer payable, and a
-			# completed one shows up in the live-subscription check that follows.
+			# Fine only if the session is no longer payable: completed since it
+			# was listed (the live-subscription check that follows catches its
+			# subscription) or expired. A still-open one, or an error reading it
+			# back, stops the checkout rather than leave two payable sessions.
+			current = _as_dict(_stripe_module.checkout.Session.retrieve(session["id"]))  # type: ignore[union-attr]
+			if current.get("status") == "open":
+				raise HTTPException(
+					status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+					detail="Your earlier checkout couldn't be closed just now. Try again in a moment.",
+				) from exc
 			logger.info("Checkout session %s could not be expired: %s", session["id"], exc)
 
 
@@ -406,6 +414,13 @@ async def change_subscription_tier(
 		stripe_sub = _as_dict(
 			_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
 		)
+		if stripe_sub.get("status", "active") not in _PLAN_GRANTING_STATUSES:
+			# Unpaid or ended in Stripe: a change would carry no immediate charge
+			# on the same-price path, so it must not restore a paid plan.
+			raise HTTPException(
+				status_code=status.HTTP_402_PAYMENT_REQUIRED,
+				detail="Your subscription has an unpaid invoice. Settle it before changing plans.",
+			)
 		item = stripe_sub["items"]["data"][0]
 		item_id = item["id"]
 		# Stripe's current plan, not our record, which lags it until the
@@ -439,6 +454,17 @@ async def change_subscription_tier(
 					"plan hasn't changed. Check your card and try again."
 				),
 			) from exc
+		if isinstance(updated, dict) and updated.get("status", "active") not in _PLAN_GRANTING_STATUSES:
+			# Stripe took the change but the subscription isn't in good standing;
+			# the webhook applies whatever Stripe settles on.
+			logger.warning(
+				"Plan change to %s for user %s left subscription %s %s",
+				new_tier, user_id, sub.stripe_subscription_id, updated.get("status"),
+			)
+			raise HTTPException(
+				status_code=status.HTTP_402_PAYMENT_REQUIRED,
+				detail="Your subscription has an unpaid invoice. Settle it before changing plans.",
+			)
 		# Stripe confirms with customer.subscription.updated; reflect the
 		# change now so the user isn't left on the old plan meanwhile.
 		sub.tier = new_tier

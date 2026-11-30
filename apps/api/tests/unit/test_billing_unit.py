@@ -420,6 +420,7 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 				create=MagicMock(return_value=fake_session),
 				list=MagicMock(return_value={"data": []}),
 				expire=MagicMock(),
+				retrieve=MagicMock(return_value={"status": "complete"}),
 			)
 		),
 		Subscription=types.SimpleNamespace(
@@ -1080,6 +1081,64 @@ class TestRoundFiveGuards:
 			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
 
 		assert exc.value.status_code == 409
+		stripe.checkout.Session.create.assert_not_called()
+
+
+class TestRoundSixGuards:
+	"""Third-party review, round 6 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_an_unpaid_subscription_cannot_change_plans(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "unpaid",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_unpaid", "sub_unpaid", "creator")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 402
+		bs._stripe_module.Subscription.modify.assert_not_called()
+		await test_db.refresh(sub)
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_a_change_stripe_leaves_unpaid_is_not_granted(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {"status": "unpaid", "items": {"data": []}}
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_after", "sub_after", "pro")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert exc.value.status_code == 402
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_a_session_that_stays_open_after_a_failed_expiry_stops_checkout(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A transient error must not leave the old session payable beside a new one."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		stripe = bs._stripe_module
+		stripe.checkout.Session.list.return_value = {"data": [{"id": "cs_still_open"}]}
+		stripe.checkout.Session.expire.side_effect = stripe.error.StripeError("api_connection_error")
+		stripe.checkout.Session.retrieve.return_value = {"status": "open"}
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 503
 		stripe.checkout.Session.create.assert_not_called()
 
 

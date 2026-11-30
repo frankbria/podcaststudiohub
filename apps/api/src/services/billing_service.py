@@ -395,6 +395,16 @@ async def change_subscription_tier(
 		)
 
 	sub = await get_or_create_subscription(db, user_id, tenant_id)
+	# One plan change at a time per user: the read of Stripe's current plan
+	# and the update it decides must not interleave with another request's.
+	sub = (
+		await db.execute(
+			select(BillingSubscription)
+			.where(BillingSubscription.id == sub.id)
+			.with_for_update()
+			.execution_options(populate_existing=True)
+		)
+	).scalar_one()
 	if not _has_live_stripe_subscription(sub):
 		if new_tier == "free":
 			return sub
@@ -468,8 +478,9 @@ async def change_subscription_tier(
 		# Stripe confirms with customer.subscription.updated; reflect the
 		# change now so the user isn't left on the old plan meanwhile.
 		sub.tier = new_tier
-		sub.price_monthly = _charged_monthly_amount(updated, price_id) or Decimal(
-			str(PRICING_TIERS[new_tier]["price_monthly"])
+		charged = _charged_monthly_amount(updated, price_id)
+		sub.price_monthly = (
+			charged if charged is not None else Decimal(str(PRICING_TIERS[new_tier]["price_monthly"]))
 		)
 		sub.auto_renew = True
 

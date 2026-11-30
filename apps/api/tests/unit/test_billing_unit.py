@@ -1142,6 +1142,47 @@ class TestRoundSixGuards:
 		stripe.checkout.Session.create.assert_not_called()
 
 
+class TestRoundSevenGuards:
+	"""Third-party review, round 7 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_a_plan_change_locks_the_subscription_row(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_lockpc", "sub_lockpc", "creator")
+		order = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				order.append("lock")
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+		retrieve = bs._stripe_module.Subscription.retrieve
+		retrieve.side_effect = lambda sid: order.append("retrieve") or retrieve.return_value
+
+		await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert order[:2] == ["lock", "retrieve"]
+
+	@pytest.mark.asyncio
+	async def test_a_zero_dollar_price_is_recorded_as_zero(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		from decimal import Decimal
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {
+			"items": {"data": [{"price": {"id": "price_creator_test", "unit_amount": 0}}]}
+		}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_zero", "sub_zero", "pro")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert sub.price_monthly == Decimal("0")
+
+
 class TestCancelCallsStripe:
 	@pytest.mark.asyncio
 	async def test_at_period_end(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:

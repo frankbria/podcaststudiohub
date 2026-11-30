@@ -11,6 +11,7 @@ from ..utils.datetime_utils import utcnow
 
 class SubscriptionTier(str, Enum):
 	FREE = "free"
+	CREATOR = "creator"
 	PRO = "pro"
 	ENTERPRISE = "enterprise"
 

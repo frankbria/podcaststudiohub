@@ -41,6 +41,7 @@ dependencies = [
     "requests>=2.34.2",
     "pymupdf>=1.28.2",
     "youtube-transcript-api>=1.2.4",
+    "stripe>=17.1.0",
 ]
 
 [build-system]

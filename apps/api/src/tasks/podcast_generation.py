@@ -32,6 +32,7 @@ from src.services.content_extraction_service import ContentExtractionService
 from src.tasks.callbacks import _update_episode, _utcnow_iso, _queue_orphaned_storage
 from src.tasks.content_review import episode_held_for_review
 from src.tasks.idempotency import acquire_generation_lock, release_generation_lock
+from src.tasks.minute_metering import bill_generation_minutes
 from src.tasks.progress import BestEffortProgressTask
 from src.tasks.script_cache import load_run, save_run
 from src.tasks.rss_refresh import refresh_project_rss_feed
@@ -426,6 +427,22 @@ def _paid_script(task: Task, episode_id: str, text_content, urls, conversation_c
     return script, sources
 
 
+def _bill_minutes(episode_id: str, duration_seconds: float) -> None:
+    """Bill the finished audio against the owner's plan (pricing review, 2026-11-30).
+
+    Best effort: the audio is already paid for and made, so a failed usage
+    write is logged rather than failing the run.
+    """
+    try:
+        with SyncSessionLocal() as db:
+            episode = db.get(Episode, uuid_module.UUID(episode_id))
+            tts = _effective_tts(episode) if episode is not None else None
+            provider = tts.provider if tts is not None else "openai"
+        bill_generation_minutes(episode_id, duration_seconds, provider)
+    except Exception:  # noqa: BLE001 — the generation itself succeeded; losing one usage write must not discard paid audio
+        logger.exception("Episode %s: could not bill generation minutes", episode_id)
+
+
 def _measure_audio(audio_file_path: str) -> tuple:
     """Return ``(file_size_bytes, duration_seconds)`` for the generated file."""
     file_size_bytes = os.path.getsize(audio_file_path)
@@ -804,6 +821,7 @@ def generate_podcast_task(
             distribution_requested=enable_distribution,
         )
         file_size_bytes, duration_seconds = _measure_audio(audio_file_path)
+        _bill_minutes(episode_id, duration_seconds)
 
         # Completion
         _report_progress(self, episode_id, 'complete', 100, 'Podcast generated successfully')

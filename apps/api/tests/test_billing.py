@@ -93,12 +93,15 @@ async def test_get_subscription_usage_starts_at_zero(client):
 
 @pytest.mark.asyncio
 async def test_get_subscription_free_tier_features(client):
-	"""Free tier should have episode limit of 5."""
+	"""Free tier: 20 plan minutes, 10 draft episodes, standard voices only."""
 	headers = await register_and_login(client)
 	response = await client.get("/billing/subscription", headers=headers)
 	assert response.status_code == 200
 	data = response.json()
-	assert data["usage"]["episodes_limit"] == 5
+	assert data["usage"]["minutes_limit"] == 20
+	assert data["usage"]["minutes_used"] == 0
+	assert data["usage"]["episodes_limit"] == 10
+	assert "elevenlabs" not in data["features"]["tts_providers"]
 	assert data["usage"]["storage_limit_bytes"] == 1 * 1024 ** 3
 
 
@@ -269,7 +272,8 @@ async def test_get_usage_episodes_count_is_zero_initially(client):
 	assert response.status_code == 200
 	data = response.json()
 	assert data["usage"]["episodes"]["count"] == 0
-	assert data["usage"]["episodes"]["limit"] == 5  # free tier limit
+	assert data["usage"]["episodes"]["limit"] == 10  # free tier draft limit
+	assert data["usage"]["minutes"] == {"count": 0, "reserved": 0, "limit": 20, "percent": 0.0}
 
 
 @pytest.mark.asyncio
@@ -329,9 +333,10 @@ async def test_stripe_webhook_returns_status(client):
 
 @pytest.mark.asyncio
 async def test_pricing_config_free_tier():
-	"""Free tier should have episode limit of 5."""
+	"""Free tier: 20 plan minutes and 10 draft episodes a month."""
 	from src.utils.pricing import get_tier_limit, is_unlimited
-	assert get_tier_limit("free", "episodes_per_month") == 5
+	assert get_tier_limit("free", "minutes_per_month") == 20
+	assert get_tier_limit("free", "episodes_per_month") == 10
 	assert is_unlimited("free", "episodes_per_month") is False
 
 
@@ -345,9 +350,10 @@ async def test_pricing_config_enterprise_unlimited():
 
 @pytest.mark.asyncio
 async def test_pricing_config_pro_tier():
-	"""Pro tier should have 100 episodes per month."""
+	"""Pro tier: 500 plan minutes a month."""
 	from src.utils.pricing import get_tier_limit
-	assert get_tier_limit("pro", "episodes_per_month") == 100
+	assert get_tier_limit("pro", "minutes_per_month") == 500
+	assert get_tier_limit("pro", "episodes_per_month") == 300
 	assert get_tier_limit("pro", "storage_gb") == 50
 
 

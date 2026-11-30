@@ -44,6 +44,9 @@ class Episode(Base):
     s3_key = Column(Text, nullable=True)
     s3_url = Column(Text, nullable=True)
     duration_seconds = Column(Numeric(10, 2), nullable=True)
+    # Allowance minutes held for a generation in flight; the worker clears it
+    # when it bills the real length (usage_service / minute_metering).
+    reserved_minutes = Column(Integer, nullable=True)
     file_size_bytes = Column(BigInteger, nullable=True)
     transcript_path = Column(Text, nullable=True)
 

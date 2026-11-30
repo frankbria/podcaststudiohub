@@ -5,14 +5,26 @@ from decimal import Decimal
 from typing import Any, Dict
 from uuid import UUID
 
-from sqlalchemy import select, update
+from fastapi import HTTPException, status
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.billing_subscription import BillingSubscription
 from ..models.billing_usage import BillingUsage
-from ..utils.pricing import OVERAGE_PRICING, get_tier_limit, is_unlimited
+from ..models.episode import Episode
+from ..utils.pricing import (
+	OVERAGE_PRICING,
+	PRICING_TIERS,
+	get_tier_limit,
+	is_tts_provider_allowed,
+	is_unlimited,
+)
 from ..utils.datetime_utils import utcnow
+
+# Episode statuses in which no generation is running. Any other status means a
+# run is in flight, and its reserved_minutes still count against the plan.
+IDLE_GENERATION_STATUSES = ("draft", "complete", "failed", "distribution_failed")
 
 
 def _current_period_dates() -> tuple[date, date]:
@@ -170,6 +182,9 @@ async def get_usage_summary(db: AsyncSession, user_id: UUID, tenant_id: UUID) ->
 	api_limit = get_tier_limit(tier, "api_calls_per_month")
 
 	return {
+		"minutes_used": usage.minutes_used,
+		"minutes_reserved": await _minutes_in_flight(db, user_id),
+		"minutes_limit": get_tier_limit(tier, "minutes_per_month"),
 		"episodes_created": usage.episodes_created,
 		"episodes_limit": episodes_limit,
 		"storage_bytes": usage.storage_bytes,
@@ -198,12 +213,9 @@ async def calculate_overage_cost(
 	if usage is None:
 		return Decimal("0")
 
+	# Minutes are a hard cap (generation is refused past it), so storage is the
+	# only metered overage.
 	total = Decimal("0")
-	episode_limit = get_tier_limit(tier, "episodes_per_month")
-	if episode_limit is not None and usage.episodes_created > episode_limit:
-		overage = usage.episodes_created - episode_limit
-		total += Decimal(str(OVERAGE_PRICING["cost_per_episode_over_limit"])) * overage
-
 	storage_limit_gb = get_tier_limit(tier, "storage_gb")
 	if storage_limit_gb is not None:
 		used_gb = usage.storage_bytes / (1024 ** 3)
@@ -212,3 +224,84 @@ async def calculate_overage_cost(
 			total += Decimal(str(OVERAGE_PRICING["cost_per_gb_per_month"])) * Decimal(str(round(overage_gb, 4)))
 
 	return total
+
+
+# ---------------------------------------------------------------------------
+# Audio-minute metering (pricing review, 2026-11-30)
+# ---------------------------------------------------------------------------
+
+
+def _plan_name(tier: str) -> str:
+	return PRICING_TIERS.get(tier, PRICING_TIERS["free"])["name"]
+
+
+async def check_tts_provider(db: AsyncSession, user_id: UUID, provider: str) -> None:
+	"""Raise 403 when the user's plan does not include this voice provider.
+
+	Enforced regardless of BILLING_ENFORCEMENT_ENABLED: the kill-switch relaxes
+	quotas for test users, but premium voices cost real money per minute.
+	"""
+	tier = await _get_user_tier(db, user_id)
+	if not is_tts_provider_allowed(tier, provider):
+		raise HTTPException(
+			status_code=status.HTTP_403_FORBIDDEN,
+			detail=(
+				f"The {_plan_name(tier)} plan does not include {provider} voices. "
+				"Choose a standard voice or upgrade to Creator or Pro."
+			),
+		)
+
+
+async def _minutes_in_flight(db: AsyncSession, user_id: UUID, exclude_episode_id=None) -> int:
+	"""Minutes held by this user's generations that are still running."""
+	query = select(func.coalesce(func.sum(Episode.reserved_minutes), 0)).where(
+		Episode.user_id == user_id,
+		Episode.reserved_minutes.is_not(None),
+		Episode.generation_status.not_in(IDLE_GENERATION_STATUSES),
+	)
+	if exclude_episode_id is not None:
+		query = query.where(Episode.id != exclude_episode_id)
+	return int((await db.execute(query)).scalar_one())
+
+
+async def reserve_generation_minutes(
+	db: AsyncSession, user_id: UUID, tenant_id: UUID, episode: Episode, minutes: int
+) -> None:
+	"""Hold ``minutes`` for a generation about to start, or raise 402.
+
+	Locks the user's usage row for the current period, so two generations
+	started at once are checked one after the other and cannot both fit into
+	the last of the allowance. The caller commits (with the episode's queued
+	status) and so releases the lock. The hold lives on the episode; the worker
+	bills the real length and clears it (``tasks.minute_metering``).
+	"""
+	await _get_or_create_usage(db, user_id, tenant_id)
+	period_start, _ = _current_period_dates()
+	usage = (
+		await db.execute(
+			select(BillingUsage)
+			.where(
+				BillingUsage.user_id == user_id,
+				BillingUsage.period_start == period_start,
+			)
+			.with_for_update()
+		)
+	).scalar_one()
+
+	from ..config import settings
+	tier = await _get_user_tier(db, user_id)
+	limit = get_tier_limit(tier, "minutes_per_month")
+	if settings.BILLING_ENFORCEMENT_ENABLED and limit is not None:
+		held = await _minutes_in_flight(db, user_id, exclude_episode_id=episode.id)
+		remaining = limit - usage.minutes_used - held
+		if minutes > remaining:
+			raise HTTPException(
+				status_code=status.HTTP_402_PAYMENT_REQUIRED,
+				detail=(
+					f"This episode needs about {minutes} minutes of your plan's allowance, "
+					f"and {max(remaining, 0)} of the {_plan_name(tier)} plan's {limit} "
+					"minutes are left this month. Shorten the episode, choose a "
+					"standard voice, or upgrade your plan."
+				),
+			)
+	episode.reserved_minutes = minutes

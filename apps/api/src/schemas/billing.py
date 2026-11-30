@@ -32,6 +32,9 @@ class SubscriptionResponse(BaseModel):
 class UsageSummary(BaseModel):
 	"""Usage summary for the current billing period"""
 
+	minutes_used: int
+	minutes_reserved: int
+	minutes_limit: Optional[int]
 	episodes_created: int
 	episodes_limit: Optional[int]
 	storage_bytes: int
@@ -64,7 +67,7 @@ class BillingOverviewResponse(BaseModel):
 class CheckoutRequest(BaseModel):
 	"""Request to create a Stripe checkout session"""
 
-	tier: str = Field(..., pattern="^(pro|enterprise)$")
+	tier: str = Field(..., pattern="^(creator|pro|enterprise)$")
 	return_url: Optional[str] = None
 
 
@@ -83,7 +86,7 @@ class SubscriptionUpdateRequest(BaseModel):
 	"""Request to upgrade, downgrade, or cancel subscription"""
 
 	action: str = Field(..., pattern="^(upgrade|downgrade|cancel)$")
-	tier: Optional[str] = Field(None, pattern="^(free|pro|enterprise)$")
+	tier: Optional[str] = Field(None, pattern="^(free|creator|pro|enterprise)$")
 	at_period_end: bool = True
 
 

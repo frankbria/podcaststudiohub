@@ -1,8 +1,10 @@
 """Billing service: Stripe integration and subscription management"""
 
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -11,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import arm_tenant_context, set_tenant_context
 from ..models.billing_subscription import BillingSubscription, SubscriptionStatus, SubscriptionTier
-from ..utils.pricing import PRICING_TIERS
+from ..utils.pricing import PAID_SELF_SERVE_TIERS, PRICING_TIERS
 from ..utils.datetime_utils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -74,6 +76,87 @@ async def get_subscription(db: AsyncSession, user_id: UUID) -> Optional[BillingS
 
 
 # ---------------------------------------------------------------------------
+# Stripe prices <-> plans
+# ---------------------------------------------------------------------------
+#
+# What a plan costs lives in Stripe: checkout charges the configured recurring
+# Price, and webhooks map the subscription's Price back to a plan. Nothing in
+# this module builds an amount, so changing a price is a Stripe change plus a
+# settings change, never a code change.
+
+
+def _settings():
+	from ..config import settings  # type: ignore[import]
+	return settings
+
+
+def price_id_for_tier(tier: str) -> Optional[str]:
+	"""Return the Stripe Price id configured for a self-serve plan, or None."""
+	settings = _settings()
+	return {
+		"creator": settings.STRIPE_PRICE_CREATOR_MONTHLY,
+		"pro": settings.STRIPE_PRICE_PRO_MONTHLY,
+	}.get(tier) or None
+
+
+def tier_for_price_id(price_id: Optional[str]) -> Optional[str]:
+	"""Return the plan a Stripe Price id is configured for, or None."""
+	if not price_id:
+		return None
+	for tier in PAID_SELF_SERVE_TIERS:
+		if price_id_for_tier(tier) == price_id:
+			return tier
+	return None
+
+
+def _plan_name(tier: str) -> str:
+	return PRICING_TIERS.get(tier, {}).get("name", tier.title())
+
+
+def _require_price_id(tier: str) -> str:
+	price_id = price_id_for_tier(tier)
+	if not price_id:
+		logger.error("No Stripe price configured for the %s plan (STRIPE_PRICE_%s_MONTHLY)", tier, tier.upper())
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail=f"The {_plan_name(tier)} plan is not available for purchase yet.",
+		)
+	return price_id
+
+
+def _as_dict(obj: Any) -> Any:
+	"""Return a plain dict for a Stripe object (stripe>=13 objects are not dicts)."""
+	to_dict = getattr(obj, "to_dict", None)
+	return to_dict() if callable(to_dict) else obj
+
+
+def _frontend_url(path: str) -> str:
+	return f"{_settings().FRONTEND_URL.rstrip('/')}{path}"
+
+
+def _checked_return_url(return_url: Optional[str]) -> Optional[str]:
+	"""Allow a checkout return URL only on our own frontend's origin.
+
+	Stripe sends the paying user to it afterwards, so an arbitrary URL would
+	turn checkout into an open redirect.
+	"""
+	if not return_url:
+		return None
+	allowed = urlparse(_settings().FRONTEND_URL)
+	given = urlparse(return_url)
+	if (given.scheme, given.netloc) != (allowed.scheme, allowed.netloc):
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="return_url must be on this site.",
+		)
+	return return_url
+
+
+def _has_live_stripe_subscription(sub: BillingSubscription) -> bool:
+	return bool(sub.stripe_subscription_id) and sub.status != SubscriptionStatus.CANCELED
+
+
+# ---------------------------------------------------------------------------
 # Checkout
 # ---------------------------------------------------------------------------
 
@@ -84,21 +167,27 @@ async def create_checkout_session(
 	tenant_id: UUID,
 	tier: str,
 	return_url: Optional[str] = None,
+	email: Optional[str] = None,
 ) -> Dict[str, str]:
 	"""Create a Stripe Checkout session (or mock URL when Stripe not configured)."""
-	if tier not in ("pro", "enterprise"):
+	if tier == "enterprise":
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="Enterprise tier requires custom pricing; contact sales.",
+		)
+	if tier not in PAID_SELF_SERVE_TIERS:
 		raise HTTPException(
 			status_code=status.HTTP_400_BAD_REQUEST,
 			detail=f"Invalid tier for checkout: {tier}",
 		)
+	return_url = _checked_return_url(return_url)
 
 	sub = await get_or_create_subscription(db, user_id, tenant_id)
 
 	if not _stripe_enabled():
 		# In production a mock URL would send paying users to a dead link, so
 		# signal billing is disabled instead. The mock URL is dev/test only (issue #298).
-		from ..config import settings  # type: ignore[import]
-		if settings.is_production:
+		if _settings().is_production:
 			raise HTTPException(
 				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
 				detail="Billing is not configured; upgrades are currently unavailable.",
@@ -108,38 +197,36 @@ async def create_checkout_session(
 		return {"checkout_url": mock_url}
 
 	# Real Stripe mode
-	_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
-	tier_config = PRICING_TIERS.get(tier, {})
-	price_monthly = tier_config.get("price_monthly")
-	if price_monthly is None:
+	price_id = _require_price_id(tier)
+	if _has_live_stripe_subscription(sub):
+		# A second checkout would start a second, separately billed subscription.
 		raise HTTPException(
-			status_code=status.HTTP_400_BAD_REQUEST,
-			detail="Enterprise tier requires custom pricing; contact sales.",
+			status_code=status.HTTP_409_CONFLICT,
+			detail="You already have a paid plan; change it instead of checking out again.",
 		)
+	_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
 
 	# Ensure Stripe customer exists
 	customer_id = sub.stripe_customer_id
 	if not customer_id:
-		customer = _stripe_module.Customer.create(metadata={"user_id": str(user_id)})  # type: ignore[union-attr]
+		customer_args: Dict[str, Any] = {"metadata": {"user_id": str(user_id)}}
+		if email:
+			customer_args["email"] = email
+		customer = _stripe_module.Customer.create(**customer_args)  # type: ignore[union-attr]
 		sub.stripe_customer_id = customer.id
 		await db.commit()
 		customer_id = customer.id
 
+	metadata = {"user_id": str(user_id), "tier": tier}
 	session = _stripe_module.checkout.Session.create(  # type: ignore[union-attr]
 		customer=customer_id,
 		mode="subscription",
-		line_items=[{
-			"price_data": {
-				"currency": "usd",
-				"unit_amount": int(price_monthly * 100),
-				"recurring": {"interval": "month"},
-				"product_data": {"name": f"Podcastfy {tier_config['name']}"},
-			},
-			"quantity": 1,
-		}],
-		success_url=return_url or "http://localhost:3000/billing/success",
-		cancel_url=return_url or "http://localhost:3000/billing/cancel",
-		metadata={"user_id": str(user_id), "tier": tier},
+		line_items=[{"price": price_id, "quantity": 1}],
+		success_url=return_url or _frontend_url("/?checkout=success"),
+		cancel_url=return_url or _frontend_url("/?checkout=canceled"),
+		client_reference_id=str(user_id),
+		metadata=metadata,
+		subscription_data={"metadata": metadata},
 	)
 	return {"checkout_url": session.url}
 
@@ -155,7 +242,11 @@ async def update_subscription_tier(
 	tenant_id: UUID,
 	new_tier: str,
 ) -> BillingSubscription:
-	"""Upgrade or downgrade subscription tier."""
+	"""Set a subscription's plan locally, with no payment.
+
+	Used by webhooks (after Stripe has taken payment) and, through
+	change_subscription_tier, by dev and test setups without Stripe.
+	"""
 	if new_tier not in PRICING_TIERS:
 		raise HTTPException(
 			status_code=status.HTTP_400_BAD_REQUEST,
@@ -176,20 +267,106 @@ async def update_subscription_tier(
 	return sub
 
 
+async def change_subscription_tier(
+	db: AsyncSession,
+	user_id: UUID,
+	tenant_id: UUID,
+	new_tier: str,
+) -> BillingSubscription:
+	"""Upgrade or downgrade a plan on the user's request.
+
+	With Stripe on, a paid plan is only ever granted by Stripe: a user with no
+	subscription goes through checkout, an existing subscription has its Price
+	swapped (prorated), and moving to Free cancels at the period's end. Without
+	Stripe, production refuses and dev/test set the plan directly.
+	"""
+	if new_tier not in PRICING_TIERS:
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail=f"Unknown tier: {new_tier}",
+		)
+
+	if not _stripe_enabled():
+		if _settings().is_production:
+			raise HTTPException(
+				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+				detail="Billing is not configured; plan changes are currently unavailable.",
+			)
+		return await update_subscription_tier(db, user_id, tenant_id, new_tier)
+
+	if new_tier == "enterprise":
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="Enterprise tier requires custom pricing; contact sales.",
+		)
+
+	sub = await get_or_create_subscription(db, user_id, tenant_id)
+	if not _has_live_stripe_subscription(sub):
+		if new_tier == "free":
+			return sub
+		raise HTTPException(
+			status_code=status.HTTP_409_CONFLICT,
+			detail="Start a paid plan through checkout.",
+		)
+
+	_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
+	if new_tier == "free":
+		_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+			sub.stripe_subscription_id, cancel_at_period_end=True
+		)
+		sub.auto_renew = False
+	else:
+		price_id = _require_price_id(new_tier)
+		stripe_sub = _as_dict(
+			_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
+		)
+		item_id = stripe_sub["items"]["data"][0]["id"]
+		_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+			sub.stripe_subscription_id,
+			items=[{"id": item_id, "price": price_id}],
+			proration_behavior="create_prorations",
+			cancel_at_period_end=False,
+			metadata={"user_id": str(user_id), "tier": new_tier},
+		)
+		# Stripe confirms with customer.subscription.updated; reflect the
+		# change now so the user isn't left on the old plan meanwhile.
+		sub.tier = new_tier
+		sub.price_monthly = Decimal(str(PRICING_TIERS[new_tier]["price_monthly"]))
+		sub.auto_renew = True
+
+	sub.updated_at = utcnow()
+	await db.commit()
+	await db.refresh(sub)
+	return sub
+
+
 async def cancel_subscription(
 	db: AsyncSession,
 	user_id: UUID,
 	tenant_id: UUID,
 	at_period_end: bool = True,
 ) -> BillingSubscription:
-	"""Cancel subscription."""
+	"""Cancel subscription, in Stripe first when there is a Stripe subscription."""
 	sub = await get_or_create_subscription(db, user_id, tenant_id)
+
+	if _stripe_enabled() and _has_live_stripe_subscription(sub):
+		_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
+		if at_period_end:
+			_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+				sub.stripe_subscription_id, cancel_at_period_end=True
+			)
+		else:
+			_stripe_module.Subscription.cancel(sub.stripe_subscription_id)  # type: ignore[union-attr]
 
 	if at_period_end:
 		sub.auto_renew = False
 	else:
 		sub.status = SubscriptionStatus.CANCELED
 		sub.canceled_at = utcnow()
+		# A canceled plan grants nothing: drop to Free now rather than leave
+		# the paid limits in force.
+		sub.tier = SubscriptionTier.FREE
+		sub.price_monthly = None
 
 	sub.updated_at = utcnow()
 	await db.commit()
@@ -243,6 +420,7 @@ async def process_webhook(
 			detail="Invalid webhook signature",
 		)
 
+	event = _as_dict(event)
 	event_type = event.get("type", "")
 	data = event.get("data", {}).get("object", {})
 
@@ -281,8 +459,21 @@ async def _bootstrap_webhook_tenant(db: AsyncSession, customer_id: Optional[str]
 	return True
 
 
+def _from_unix(value: Any) -> Optional[datetime]:
+	if not value:
+		return None
+	return datetime.fromtimestamp(int(value), tz=timezone.utc).replace(tzinfo=None)
+
+
+# Stripe statuses under which the subscribed plan is in force. "past_due"
+# keeps it while Stripe retries the card; "incomplete" (first payment not yet
+# made) grants nothing yet.
+_PLAN_GRANTING_STATUSES = ("active", "trialing", "past_due")
+_PLAN_ENDING_STATUSES = ("canceled", "incomplete_expired", "unpaid")
+
+
 async def _handle_subscription_updated(db: AsyncSession, subscription_obj: Dict[str, Any]) -> None:
-	"""Update local subscription from Stripe data."""
+	"""Update local subscription from Stripe data, including which plan it is."""
 	stripe_sub_id = subscription_obj.get("id")
 	customer_id = subscription_obj.get("customer")
 	stripe_status = subscription_obj.get("status", "active")
@@ -298,6 +489,39 @@ async def _handle_subscription_updated(db: AsyncSession, subscription_obj: Dict[
 	sub = result.scalar_one_or_none()
 	if sub is None:
 		return
+
+	items = (subscription_obj.get("items") or {}).get("data") or []
+	item = items[0] if items else {}
+	price = item.get("price") or {}
+	tier = tier_for_price_id(price.get("id"))
+
+	if stripe_status in _PLAN_ENDING_STATUSES:
+		sub.tier = SubscriptionTier.FREE
+		sub.price_monthly = None
+	elif stripe_status in _PLAN_GRANTING_STATUSES:
+		if tier is not None:
+			sub.tier = tier
+			amount = price.get("unit_amount")
+			if amount is not None:
+				sub.price_monthly = Decimal(amount) / 100
+		elif price.get("id"):
+			logger.warning(
+				"Stripe subscription %s uses price %s, which no plan is configured for; "
+				"leaving the plan unchanged",
+				stripe_sub_id,
+				price.get("id"),
+			)
+
+	# Since Stripe API 2025-03-31 the billing period is on the item.
+	period_start = item.get("current_period_start") or subscription_obj.get("current_period_start")
+	period_end = item.get("current_period_end") or subscription_obj.get("current_period_end")
+	if period_start:
+		sub.billing_cycle_start = _from_unix(period_start)
+	if period_end:
+		sub.billing_cycle_end = _from_unix(period_end)
+		sub.renewal_date = _from_unix(period_end)
+	if "cancel_at_period_end" in subscription_obj:
+		sub.auto_renew = not subscription_obj["cancel_at_period_end"]
 
 	sub.stripe_subscription_id = stripe_sub_id
 	sub.status = _map_stripe_status(stripe_status)
@@ -324,6 +548,7 @@ async def _handle_subscription_deleted(db: AsyncSession, subscription_obj: Dict[
 	sub.status = SubscriptionStatus.CANCELED
 	sub.canceled_at = utcnow()
 	sub.tier = SubscriptionTier.FREE
+	sub.price_monthly = None
 	sub.updated_at = utcnow()
 	await db.commit()
 
@@ -332,8 +557,12 @@ def _map_stripe_status(stripe_status: str) -> str:
 	"""Map Stripe subscription status to local status."""
 	mapping = {
 		"active": SubscriptionStatus.ACTIVE,
+		"trialing": SubscriptionStatus.ACTIVE,
 		"past_due": SubscriptionStatus.PAST_DUE,
+		"incomplete": SubscriptionStatus.PAST_DUE,
+		"unpaid": SubscriptionStatus.PAST_DUE,
 		"canceled": SubscriptionStatus.CANCELED,
+		"incomplete_expired": SubscriptionStatus.CANCELED,
 		"paused": SubscriptionStatus.PAUSED,
 	}
 	return mapping.get(stripe_status, SubscriptionStatus.ACTIVE)

@@ -1336,6 +1336,28 @@ class TestWebhookMapsPriceToPlan:
 		assert sub.tier == "creator"
 
 	@pytest.mark.asyncio
+	async def test_a_deletion_reads_the_row_under_lock(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_dlock", "sub_dlock", tier="pro")
+		locked = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				locked.append(statement)
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_dlock", "customer": "cus_dlock"})
+
+		assert locked
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+
+	@pytest.mark.asyncio
 	async def test_another_subscription_ending_leaves_the_plan(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:

@@ -682,6 +682,7 @@ async def _handle_subscription_updated(
 		select(BillingSubscription)
 		.where(BillingSubscription.stripe_customer_id == customer_id)
 		.with_for_update()
+		.execution_options(populate_existing=True)
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:
@@ -761,10 +762,13 @@ async def _handle_subscription_deleted(db: AsyncSession, subscription_obj: Dict[
 	if not await _bootstrap_webhook_tenant(db, customer_id):
 		return
 
+	# Locked and re-read, like the update handler, so a replacement applied
+	# concurrently is seen here before this decides the deletion is ours.
 	result = await db.execute(
-		select(BillingSubscription).where(
-			BillingSubscription.stripe_customer_id == customer_id
-		)
+		select(BillingSubscription)
+		.where(BillingSubscription.stripe_customer_id == customer_id)
+		.with_for_update()
+		.execution_options(populate_existing=True)
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:

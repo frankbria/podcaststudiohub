@@ -187,10 +187,17 @@ def _tts_provider(episode: Episode) -> str:
     return tts.provider if tts is not None else "openai"
 
 
+# Backends that apply a configured ``speed`` (engine.tts.openai); the others
+# ignore the key, so it must not shrink their estimate.
+_SPEED_AWARE_PROVIDERS = ("openai",)
+
+
 def _voice_speed(episode: Episode):
-    """The configured speaking-rate multiplier, if the voice sets one."""
+    """The configured speaking-rate multiplier, where the voice applies one."""
     tts = _effective_tts_config(episode)
-    config = tts.config if tts is not None and isinstance(tts.config, dict) else {}
+    if tts is None or tts.provider not in _SPEED_AWARE_PROVIDERS:
+        return None
+    config = tts.config if isinstance(tts.config, dict) else {}
     return config.get("speed")
 
 
@@ -211,8 +218,9 @@ def _check_source_size(text_content: list) -> None:
     Checked here, before anything is queued or paid for, for the text the API
     already has; the engine checks again once pending URLs are fetched.
     """
-    # Measured exactly as the engine joins them (engine.script.generate_script).
-    total = len("\n\n".join(t.strip() for t in text_content if t and t.strip()))
+    # The text the worker receives (_task_kwargs joins it), trimmed at the ends
+    # as the engine trims each source; URL sources are checked by the engine.
+    total = len("\n\n".join(text_content).strip())
     limit = settings.ENGINE_MAX_SOURCE_CHARS
     if total > limit:
         raise HTTPException(

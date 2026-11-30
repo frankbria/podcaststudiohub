@@ -146,6 +146,8 @@ def estimated_billable_minutes(
 		rate = float(speed) if speed is not None else 1.0
 	except (TypeError, ValueError):
 		rate = 1.0
+	if not math.isfinite(rate):  # float() accepts "nan" and "inf"
+		rate = 1.0
 	rate = min(max(rate, MIN_VOICE_SPEED), MAX_VOICE_SPEED)
 	audio_minutes = math.ceil(words / (WORDS_PER_MINUTE * rate))
 	return max(1, audio_minutes) * minute_multiplier(provider)

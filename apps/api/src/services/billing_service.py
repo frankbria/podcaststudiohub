@@ -243,13 +243,26 @@ async def create_checkout_session(
 		)
 	_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
 
-	# Ensure Stripe customer exists
+	# Lock the row so two first checkouts at once can't each create a Stripe
+	# customer: the second waits, then sees the first one's customer id.
+	sub = (
+		await db.execute(
+			select(BillingSubscription)
+			.where(BillingSubscription.id == sub.id)
+			.with_for_update()
+			.execution_options(populate_existing=True)
+		)
+	).scalar_one()
 	customer_id = sub.stripe_customer_id
 	if not customer_id:
 		customer_args: Dict[str, Any] = {"metadata": {"user_id": str(user_id)}}
 		if email:
 			customer_args["email"] = email
-		customer = _stripe_module.Customer.create(**customer_args)  # type: ignore[union-attr]
+		customer = _stripe_module.Customer.create(  # type: ignore[union-attr]
+			# Belt and braces: Stripe returns the same customer for a retried key.
+			idempotency_key=f"customer-for-user-{user_id}",
+			**customer_args,
+		)
 		sub.stripe_customer_id = customer.id
 		await db.commit()
 		customer_id = customer.id
@@ -492,11 +505,27 @@ async def process_webhook(
 	data = event.get("data", {}).get("object", {})
 
 	if event_type in ("customer.subscription.updated", "customer.subscription.created"):
-		await _handle_subscription_updated(db, data)
+		await _handle_subscription_updated(db, _latest_subscription(data))
 	elif event_type == "customer.subscription.deleted":
 		await _handle_subscription_deleted(db, data)
 
 	return {"status": "processed", "event_type": event_type}
+
+
+def _latest_subscription(subscription_obj: Dict[str, Any]) -> Dict[str, Any]:
+	"""Stripe's current state of the subscription an event is about.
+
+	Stripe does not guarantee delivery order, so an older event can arrive
+	after a newer one (a Pro ``active`` after the downgrade to Creator). The
+	event only says which subscription changed; what is applied is read fresh.
+	A failure here propagates, so the webhook fails and Stripe retries it.
+	"""
+	subscription_id = subscription_obj.get("id")
+	if not subscription_id:
+		return subscription_obj
+	return _as_dict(
+		_stripe_module.Subscription.retrieve(subscription_id)  # type: ignore[union-attr]
+	)
 
 
 async def _bootstrap_webhook_tenant(db: AsyncSession, customer_id: Optional[str]) -> bool:

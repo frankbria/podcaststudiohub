@@ -314,6 +314,27 @@ async def test_a_slow_voice_holds_more_minutes(client, test_db):
 
 
 @pytest.mark.asyncio
+async def test_speed_only_counts_for_voices_that_apply_it(client, test_db):
+	"""ElevenLabs ignores a stored speed, so it must not shrink the hold."""
+	headers, _, _ = await register(client)
+	upgrade = await client.patch(
+		"/billing/subscription", headers=headers, json={"action": "upgrade", "tier": "pro"}
+	)
+	assert upgrade.status_code == 200, upgrade.text
+	episode_id = await _episode(client, headers, await _project(client, headers))
+	tts_id = await _create_tts_config(
+		client, headers, "elevenlabs", {**ELEVENLABS_TTS_CONFIG, "speed": 4}
+	)
+	resp = await client.put(f"/episodes/{episode_id}", headers=headers, json={"tts_config_id": tts_id})
+	assert resp.status_code == 200, resp.text
+
+	resp, _ = await _generate(client, headers, episode_id)
+
+	assert resp.status_code == 202, resp.text
+	assert await _reserved(test_db, episode_id) == 56  # 14 minutes x4, speed ignored
+
+
+@pytest.mark.asyncio
 async def test_quota_enforcement_off_still_holds_but_never_refuses(client, test_db, monkeypatch):
 	from src.config import settings
 	monkeypatch.setattr(settings, "BILLING_ENFORCEMENT_ENABLED", False)
@@ -369,6 +390,9 @@ def test_source_size_counts_the_separators_the_engine_adds(monkeypatch):
 		_check_source_size(["a" * 50, "b" * 50])  # joined: 102 characters
 	assert exc.value.status_code == 400
 	_check_source_size(["a" * 50, "b" * 49])  # joined: 101
+	# A space inside the joined text survives the engine's trim.
+	with pytest.raises(HTTPException):
+		_check_source_size(["a" * 50 + " ", "b" * 49])
 
 
 # ---------------------------------------------------------------------------

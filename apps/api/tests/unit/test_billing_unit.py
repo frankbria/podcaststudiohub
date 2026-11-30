@@ -110,6 +110,8 @@ class TestMinutePricing:
 		# Out-of-range or unreadable speeds fall back to the nearest bound / 1.0.
 		assert estimated_billable_minutes(2000, "openai", 0.01) == 54
 		assert estimated_billable_minutes(2000, "openai", "fast") == 14
+		assert estimated_billable_minutes(2000, "openai", "NaN") == 14
+		assert estimated_billable_minutes(2000, "openai", float("inf")) == 14
 
 	def test_billing_from_duration(self):
 		from src.utils.pricing import billable_minutes_for_duration
@@ -261,9 +263,15 @@ def _enable_stripe(
 	class _SigError(Exception):
 		pass
 
+	def _retrieve(subscription_id):
+		# Stripe's current state: by default, what the event itself says.
+		event = bs._as_dict(getattr(construct_event, "return_value", None)) or {}
+		return (event.get("data") or {}).get("object") or {}
+
 	fake = types.SimpleNamespace()
 	fake.Webhook = types.SimpleNamespace(construct_event=construct_event)
 	fake.error = types.SimpleNamespace(SignatureVerificationError=_SigError)
+	fake.Subscription = types.SimpleNamespace(retrieve=MagicMock(side_effect=_retrieve))
 	monkeypatch.setattr(bs, "_STRIPE_AVAILABLE", True)
 	monkeypatch.setattr(bs, "_stripe_module", fake)
 	monkeypatch.setattr(bs, "_get_stripe_key", lambda: "fake-stripe-key")
@@ -699,7 +707,10 @@ class TestCheckoutUsesStripePrice:
 		await bs.create_checkout_session(test_db, user_id, tenant_id, "creator", email="a@example.com")
 
 		bs._stripe_module.Customer.create.assert_called_once()
-		assert bs._stripe_module.Customer.create.call_args.kwargs["email"] == "a@example.com"
+		customer_kwargs = bs._stripe_module.Customer.create.call_args.kwargs
+		assert customer_kwargs["email"] == "a@example.com"
+		# A retried or concurrent first checkout gets the same Stripe customer.
+		assert customer_kwargs["idempotency_key"] == f"customer-for-user-{user_id}"
 		kwargs = bs._stripe_module.checkout.Session.create.call_args.kwargs
 		assert kwargs["line_items"] == [{"price": "price_creator_test", "quantity": 1}]
 		assert kwargs["subscription_data"]["metadata"]["tier"] == "creator"
@@ -1095,6 +1106,31 @@ class TestWebhookMapsPriceToPlan:
 
 		await test_db.refresh(sub)
 		assert sub.stripe_subscription_id == "sub_new"
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_webhook_applies_stripes_current_state_not_the_event(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A late Pro event after a downgrade to Creator must not restore Pro:
+		the subscription is read fresh from Stripe."""
+		stale = {
+			"type": "customer.subscription.updated",
+			"data": {"object": self._sub_obj("cus_fresh", "price_pro_test")},
+		}
+		bs, _ = _enable_stripe(monkeypatch, MagicMock(return_value=stale))
+		from src.config import settings
+		monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_creator_test", raising=False)
+		monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", "price_pro_test", raising=False)
+		bs._stripe_module.Subscription.retrieve = MagicMock(
+			return_value=self._sub_obj("cus_fresh", "price_creator_test", unit_amount=2500)
+		)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_fresh", "sub_hook", tier="creator")
+
+		await bs.process_webhook(test_db, b"{}", "sig", "whsec_test")
+
+		bs._stripe_module.Subscription.retrieve.assert_called_once_with("sub_hook")
+		await test_db.refresh(sub)
 		assert sub.tier == "creator"
 
 	@pytest.mark.asyncio

@@ -22,7 +22,7 @@ from src.tasks.podcast_generation import _run_native_engine
 def _fake_engine(audio_path=None, side_effect=None):
     """Stand in for the engine, autospecced so a call the real one rejects fails."""
     return create_autospec(
-        _run_native_engine, return_value=(audio_path, None), side_effect=side_effect
+        _run_native_engine, return_value=(audio_path, None, "openai"), side_effect=side_effect
     )
 
 

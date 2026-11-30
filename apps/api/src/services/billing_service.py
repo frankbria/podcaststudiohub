@@ -143,8 +143,11 @@ def _checked_return_url(return_url: Optional[str]) -> Optional[str]:
 	if not return_url:
 		return None
 	allowed = urlparse(_settings().FRONTEND_URL)
-	given = urlparse(return_url)
-	if (given.scheme, given.netloc) != (allowed.scheme, allowed.netloc):
+	try:
+		given = urlparse(return_url)
+	except ValueError:  # e.g. an unbalanced IPv6 bracket
+		given = None
+	if given is None or (given.scheme, given.netloc) != (allowed.scheme, allowed.netloc):
 		raise HTTPException(
 			status_code=status.HTTP_400_BAD_REQUEST,
 			detail="return_url must be on this site.",
@@ -154,6 +157,26 @@ def _checked_return_url(return_url: Optional[str]) -> Optional[str]:
 
 def _has_live_stripe_subscription(sub: BillingSubscription) -> bool:
 	return bool(sub.stripe_subscription_id) and sub.status != SubscriptionStatus.CANCELED
+
+
+def _stripe_error_class() -> tuple:
+	"""The SDK's base error, for ``except``; an empty tuple matches nothing."""
+	error = getattr(getattr(_stripe_module, "error", None), "StripeError", None)
+	return (error,) if isinstance(error, type) else ()
+
+
+def _expire_open_checkout_sessions(customer_id: str) -> None:
+	sessions = _as_dict(
+		_stripe_module.checkout.Session.list(customer=customer_id, status="open", limit=100)  # type: ignore[union-attr]
+	)
+	for session in sessions.get("data") or []:
+		_stripe_module.checkout.Session.expire(session["id"])  # type: ignore[union-attr]
+
+
+def _tier_rank(tier: Any) -> float:
+	"""A plan's monthly price, to tell an upgrade from a downgrade."""
+	key = getattr(tier, "value", tier)  # a SubscriptionTier or its stored string
+	return float(PRICING_TIERS.get(key, {}).get("price_monthly") or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +239,11 @@ async def create_checkout_session(
 		sub.stripe_customer_id = customer.id
 		await db.commit()
 		customer_id = customer.id
+
+	# Two open checkout sessions could both be paid before the first webhook
+	# lands, starting two separately billed subscriptions; only the newest
+	# session stays payable.
+	_expire_open_checkout_sessions(customer_id)
 
 	metadata = {"user_id": str(user_id), "tier": tier}
 	session = _stripe_module.checkout.Session.create(  # type: ignore[union-attr]
@@ -321,13 +349,31 @@ async def change_subscription_tier(
 			_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
 		)
 		item_id = stripe_sub["items"]["data"][0]["id"]
-		_stripe_module.Subscription.modify(  # type: ignore[union-attr]
-			sub.stripe_subscription_id,
-			items=[{"id": item_id, "price": price_id}],
-			proration_behavior="create_prorations",
-			cancel_at_period_end=False,
-			metadata={"user_id": str(user_id), "tier": new_tier},
-		)
+		change: Dict[str, Any] = {
+			"items": [{"id": item_id, "price": price_id}],
+			"cancel_at_period_end": False,
+			"metadata": {"user_id": str(user_id), "tier": new_tier},
+		}
+		if _tier_rank(new_tier) > _tier_rank(sub.tier):
+			# Invoice and charge the prorated difference now, and leave the
+			# subscription unchanged if that payment fails, so a higher plan is
+			# never granted before it is paid for.
+			change["proration_behavior"] = "always_invoice"
+			change["payment_behavior"] = "error_if_incomplete"
+		else:
+			# A downgrade's unused time becomes a credit on the next invoice.
+			change["proration_behavior"] = "create_prorations"
+		try:
+			_stripe_module.Subscription.modify(sub.stripe_subscription_id, **change)  # type: ignore[union-attr]
+		except _stripe_error_class() as exc:
+			logger.warning("Plan change to %s for user %s refused by Stripe: %s", new_tier, user_id, exc)
+			raise HTTPException(
+				status_code=status.HTTP_402_PAYMENT_REQUIRED,
+				detail=(
+					f"The payment for the {_plan_name(new_tier)} plan didn't go through, so your "
+					"plan hasn't changed. Check your card and try again."
+				),
+			) from exc
 		# Stripe confirms with customer.subscription.updated; reflect the
 		# change now so the user isn't left on the old plan meanwhile.
 		sub.tier = new_tier
@@ -472,6 +518,15 @@ _PLAN_GRANTING_STATUSES = ("active", "trialing", "past_due")
 _PLAN_ENDING_STATUSES = ("canceled", "incomplete_expired", "unpaid")
 
 
+def _is_other_subscription(sub: BillingSubscription, stripe_sub_id: Optional[str]) -> bool:
+	"""True when the event is about a subscription other than the live one we track."""
+	return (
+		_has_live_stripe_subscription(sub)
+		and stripe_sub_id is not None
+		and sub.stripe_subscription_id != stripe_sub_id
+	)
+
+
 async def _handle_subscription_updated(db: AsyncSession, subscription_obj: Dict[str, Any]) -> None:
 	"""Update local subscription from Stripe data, including which plan it is."""
 	stripe_sub_id = subscription_obj.get("id")
@@ -488,6 +543,16 @@ async def _handle_subscription_updated(db: AsyncSession, subscription_obj: Dict[
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:
+		return
+	if _is_other_subscription(sub, stripe_sub_id):
+		if stripe_status in _PLAN_GRANTING_STATUSES:
+			logger.error(
+				"Customer %s has a second paid subscription %s while %s is live; "
+				"it is not applied here. Refund or cancel it in Stripe.",
+				customer_id,
+				stripe_sub_id,
+				sub.stripe_subscription_id,
+			)
 		return
 
 	items = (subscription_obj.get("items") or {}).get("data") or []
@@ -543,6 +608,15 @@ async def _handle_subscription_deleted(db: AsyncSession, subscription_obj: Dict[
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:
+		return
+	if sub.stripe_subscription_id and sub.stripe_subscription_id != subscription_obj.get("id"):
+		# Another of the customer's subscriptions ended; the plan rides on this one.
+		logger.info(
+			"Ignoring deletion of subscription %s; customer %s is on %s",
+			subscription_obj.get("id"),
+			customer_id,
+			sub.stripe_subscription_id,
+		)
 		return
 
 	sub.status = SubscriptionStatus.CANCELED

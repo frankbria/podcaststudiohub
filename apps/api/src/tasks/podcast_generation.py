@@ -27,6 +27,7 @@ from src.engine.transcript import persist_transcript
 from src.engine.tts import synthesise
 from src.engine.tts.base import VoiceConfig
 from src.models.audio_snippet import AudioSnippet
+from src.models.billing_subscription import BillingSubscription
 from src.models.episode import Episode
 from src.services.content_extraction_service import ContentExtractionService
 from src.tasks.callbacks import _update_episode, _utcnow_iso, _queue_orphaned_storage
@@ -42,6 +43,7 @@ from src.tasks.s3_upload import (
     upload_to_s3_task,
 )
 from src.tasks.retry_utils import calculate_backoff
+from src.utils.pricing import is_tts_provider_allowed
 from src.utils.validators import validate_uuid
 
 logger = logging.getLogger(__name__)
@@ -335,8 +337,26 @@ def _load_native_inputs(episode_id: str) -> tuple:
         show = _show_identity(episode.project.podcast_metadata)  # NOT NULL column
         tts = _effective_tts(episode)
         if tts is None:
-            return str(episode.user_id), "openai", dict(_DEFAULT_TTS_CONFIG), show
-        return str(episode.user_id), tts.provider, dict(tts.config or {}), show
+            provider, config = "openai", dict(_DEFAULT_TTS_CONFIG)
+        else:
+            provider, config = tts.provider, dict(tts.config or {})
+        _check_plan_allows_voice(db, episode.user_id, provider)
+        return str(episode.user_id), provider, config, show
+
+
+def _check_plan_allows_voice(db, user_id, provider: str) -> None:
+    """Refuse, before any paid call, a voice the owner's plan does not include.
+
+    The API checks this when generation starts, but the episode's and the
+    project's voice can be changed while the task waits in the queue, and the
+    owner's plan can change too; this is the configuration that will actually
+    be used.
+    """
+    tier = db.execute(
+        select(BillingSubscription.tier).where(BillingSubscription.user_id == user_id)
+    ).scalar_one_or_none() or "free"
+    if not is_tts_provider_allowed(tier, provider):
+        raise EngineError(f"The {tier} plan does not include {provider} voices")
 
 
 def _collect_sources(text_content: Optional[str], urls: Optional[List[str]]) -> List[str]:
@@ -365,7 +385,11 @@ def _run_native_engine(
     longform: bool,
     distribution_requested: bool = False,
 ) -> tuple:
-    """Script, voice and store an episode with the in-repo engine (#543)."""
+    """Script, voice and store an episode with the in-repo engine (#543).
+
+    Returns ``(audio_path, transcript_path, tts_provider)``: the provider is the
+    one that voiced the audio, which is what its minutes are billed at.
+    """
     if image_paths or topic:
         # No source type produces either today (see test_dependency_reachability);
         # refuse rather than silently generate without them.
@@ -389,7 +413,7 @@ def _run_native_engine(
     # deleted while generation is still running, or finalize fails for good,
     # the delete flows can only queue a transcript the row already names.
     _update_episode(episode_id, {"transcript_path": transcript_path})
-    return str(audio_path), transcript_path
+    return str(audio_path), transcript_path, tts_provider
 
 
 def _paid_script(task: Task, episode_id: str, text_content, urls, conversation_config, longform: bool):
@@ -427,20 +451,29 @@ def _paid_script(task: Task, episode_id: str, text_content, urls, conversation_c
     return script, sources
 
 
-def _bill_minutes(episode_id: str, duration_seconds: float) -> None:
+_BILLING_ATTEMPTS = 3
+
+
+def _bill_minutes(episode_id: str, duration_seconds: float, provider: str) -> None:
     """Bill the finished audio against the owner's plan (pricing review, 2026-11-30).
 
-    Best effort: the audio is already paid for and made, so a failed usage
-    write is logged rather than failing the run.
+    A failed usage write never discards the paid-for audio. It is retried a
+    few times; if it still fails, the episode keeps its hold, which goes on
+    counting against the allowance (usage_service._minutes_in_flight) at the
+    estimate rather than letting the minutes go unrecorded.
     """
-    try:
-        with SyncSessionLocal() as db:
-            episode = db.get(Episode, uuid_module.UUID(episode_id))
-            tts = _effective_tts(episode) if episode is not None else None
-            provider = tts.provider if tts is not None else "openai"
-        bill_generation_minutes(episode_id, duration_seconds, provider)
-    except Exception:  # noqa: BLE001 — the generation itself succeeded; losing one usage write must not discard paid audio
-        logger.exception("Episode %s: could not bill generation minutes", episode_id)
+    for attempt in range(1, _BILLING_ATTEMPTS + 1):
+        try:
+            bill_generation_minutes(episode_id, duration_seconds, provider)
+            return
+        except Exception:  # noqa: BLE001 — the generation itself succeeded; a usage write must not discard paid audio
+            if attempt == _BILLING_ATTEMPTS:
+                logger.exception(
+                    "Episode %s: could not bill generation minutes; its hold stays counted",
+                    episode_id,
+                )
+                return
+            time.sleep(attempt)
 
 
 def _measure_audio(audio_file_path: str) -> tuple:
@@ -814,14 +847,14 @@ def generate_podcast_task(
         _report_progress(self, episode_id, 'extraction', 0, 'Extracting content from sources...')
 
         run_dir = tempfile.mkdtemp(prefix=GENERATION_RUN_DIR_PREFIX)
-        audio_file_path, transcript_path = _run_native_engine(
+        audio_file_path, transcript_path, tts_provider = _run_native_engine(
             self, episode_id, run_dir,
             urls=urls, text_content=text_content, image_paths=image_paths,
             topic=topic, conversation_config=conversation_config, longform=longform,
             distribution_requested=enable_distribution,
         )
         file_size_bytes, duration_seconds = _measure_audio(audio_file_path)
-        _bill_minutes(episode_id, duration_seconds)
+        _bill_minutes(episode_id, duration_seconds, tts_provider)
 
         # Completion
         _report_progress(self, episode_id, 'complete', 100, 'Podcast generated successfully')

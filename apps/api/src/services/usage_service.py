@@ -1,12 +1,12 @@
 """Usage tracking service for billing enforcement"""
 
-from datetime import date
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from typing import Any, Dict
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,9 +22,15 @@ from ..utils.pricing import (
 )
 from ..utils.datetime_utils import utcnow
 
-# Episode statuses in which no generation is running. Any other status means a
-# run is in flight, and its reserved_minutes still count against the plan.
-IDLE_GENERATION_STATUSES = ("draft", "complete", "failed", "distribution_failed")
+# Statuses that release a hold: the run never produced billable audio. Any
+# other status with reserved_minutes set still counts against the plan.
+RELEASED_GENERATION_STATUSES = ("draft", "failed")
+
+# Statuses reached after audio was made. The worker clears the hold when it
+# bills, so a hold left on one of these means billing failed; it keeps counting
+# for the period it happened in rather than handing out free minutes, and stops
+# counting when the period rolls over so it cannot block the account forever.
+FINISHED_GENERATION_STATUSES = ("complete", "distribution_failed")
 
 
 def _current_period_dates() -> tuple[date, date]:
@@ -254,10 +260,17 @@ async def check_tts_provider(db: AsyncSession, user_id: UUID, provider: str) -> 
 
 async def _minutes_in_flight(db: AsyncSession, user_id: UUID, exclude_episode_id=None) -> int:
 	"""Minutes held by this user's generations that are still running."""
+	period_start, _ = _current_period_dates()
+	period_start_at = datetime.combine(period_start, time.min, tzinfo=timezone.utc)
 	query = select(func.coalesce(func.sum(Episode.reserved_minutes), 0)).where(
 		Episode.user_id == user_id,
 		Episode.reserved_minutes.is_not(None),
-		Episode.generation_status.not_in(IDLE_GENERATION_STATUSES),
+		Episode.generation_status.not_in(RELEASED_GENERATION_STATUSES),
+		or_(
+			Episode.generation_status.not_in(FINISHED_GENERATION_STATUSES),
+			# Stamped at dispatch, when the hold was taken (tz-aware column).
+			Episode.task_started_at >= period_start_at,
+		),
 	)
 	if exclude_episode_id is not None:
 		query = query.where(Episode.id != exclude_episode_id)

@@ -10,8 +10,11 @@ import uuid
 
 import pytest
 
+from sqlalchemy import delete
+
 from src.database import SyncSessionLocal
 from src.engine import EngineError
+from src.models.billing_subscription import BillingSubscription
 from src.models.episode import Episode
 from src.models.project import Project
 from src.models.tts_configuration import TTSConfiguration
@@ -27,7 +30,7 @@ def make_episode():
     """Commit a user + project + episode, optionally with TTS configs."""
     created = []
 
-    def make(episode_tts=None, project_tts=None, podcast_metadata=None):
+    def make(episode_tts=None, project_tts=None, podcast_metadata=None, tier=None):
         tenant_id = uuid.uuid4()
         with SyncSessionLocal() as db:
             user = User(
@@ -37,6 +40,8 @@ def make_episode():
             )
             db.add(user)
             db.flush()
+            if tier is not None:
+                db.add(BillingSubscription(user_id=user.id, tenant_id=tenant_id, tier=tier))
 
             def tts(spec):
                 if spec is None:
@@ -70,6 +75,8 @@ def make_episode():
     yield make
     with SyncSessionLocal() as db:
         for user_id in created:
+            # billing_subscriptions has no FK to users, so no cascade.
+            db.execute(delete(BillingSubscription).where(BillingSubscription.user_id == user_id))
             db.delete(db.get(User, user_id))
         db.commit()
 
@@ -90,11 +97,28 @@ def test_the_episode_config_wins_over_the_project_default(make_episode):
 
 
 def test_the_project_default_applies_when_the_episode_has_none(make_episode):
-    episode_id, _ = make_episode(project_tts=("elevenlabs", ELEVENLABS))
+    episode_id, _ = make_episode(project_tts=("elevenlabs", ELEVENLABS), tier="creator")
 
     _, provider, config, _ = _load_native_inputs(episode_id)
 
     assert (provider, config) == ("elevenlabs", ELEVENLABS)
+
+
+@pytest.mark.parametrize("tier", [None, "free"])
+def test_a_voice_the_plan_does_not_include_is_refused_before_any_paid_call(make_episode, tier):
+    """The API checks the voice at dispatch; the worker checks it again, because
+    the episode's or project's voice (or the plan) can change while the task
+    waits in the queue."""
+    episode_id, _ = make_episode(episode_tts=("elevenlabs", ELEVENLABS), tier=tier)
+
+    with pytest.raises(EngineError, match="elevenlabs"):
+        _load_native_inputs(episode_id)
+
+
+def test_a_paid_plan_may_use_premium_voices(make_episode):
+    episode_id, _ = make_episode(episode_tts=("elevenlabs", ELEVENLABS), tier="pro")
+
+    assert _load_native_inputs(episode_id)[1] == "elevenlabs"
 
 
 def test_an_unconfigured_episode_gets_podcastfys_default_voices(make_episode):

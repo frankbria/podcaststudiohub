@@ -124,7 +124,7 @@ def test_acquire_still_fails_open_on_a_redis_client_error():
 
 def _run_with_status(status, *, retries=0, acquire=True):
     """Run the task with a stubbed DB status / lock and return (result, mock_gen)."""
-    mock_gen = create_autospec(_run_native_engine, return_value=("/tmp/out.mp3", None))
+    mock_gen = create_autospec(_run_native_engine, return_value=("/tmp/out.mp3", None, "openai"))
 
     audio = MagicMock()
     audio.__len__ = MagicMock(return_value=60000)

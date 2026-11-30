@@ -33,7 +33,7 @@ def _fake_engine(
 	"""Autospec of the real engine boundary: rejects any call it would reject."""
 	return create_autospec(
 		_run_native_engine,
-		return_value=(audio_path, transcript_path),
+		return_value=(audio_path, transcript_path, "openai"),
 		side_effect=side_effect,
 	)
 
@@ -214,7 +214,7 @@ def test_task_routes_engine_output_to_per_run_temp_dir():
 	def record(task, episode_id, run_dir, **kwargs):
 		seen["run_dir"] = run_dir
 		seen["existed"] = os.path.isdir(run_dir)
-		return "/tmp/output.mp3", None
+		return "/tmp/output.mp3", None, "openai"
 
 	_run_task(
 		_fake_engine(side_effect=record),

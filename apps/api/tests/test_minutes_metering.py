@@ -15,7 +15,9 @@ import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import delete, select
+from datetime import datetime, time, timedelta, timezone
+
+from sqlalchemy import delete, select, update
 
 from src.database import SyncSessionLocal
 from src.models.billing_usage import BillingUsage
@@ -214,6 +216,54 @@ async def test_a_failed_generation_releases_its_hold(client, test_db, set_system
 	assert resp.status_code == 202, resp.text
 
 
+async def _finish_without_billing(test_db, episode_id, started_at):
+	"""Leave an episode as a run whose billing write never landed: audio made,
+	hold still set."""
+	result = await test_db.execute(
+		update(Episode)
+		.where(Episode.id == uuid.UUID(episode_id))
+		.values(generation_status="complete", task_started_at=started_at)
+		.execution_options(synchronize_session=False)
+	)
+	assert result.rowcount == 1
+	await test_db.flush()
+
+
+@pytest.mark.asyncio
+async def test_an_unbilled_finished_run_keeps_its_hold_this_period(client, test_db):
+	"""If billing fails after the audio is made, the hold stands in for the
+	bill rather than freeing the minutes."""
+	headers, _, _ = await register(client)
+	project_id = await _project(client, headers)
+	first = await _episode(client, headers, project_id, 1)
+	second = await _episode(client, headers, project_id, 2)
+	resp, _ = await _generate(client, headers, first)
+	assert resp.status_code == 202, resp.text
+
+	await _finish_without_billing(test_db, first, datetime.now(timezone.utc))
+
+	resp, dispatch = await _generate(client, headers, second)
+	assert resp.status_code == 402, resp.text
+	dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_unbilled_hold_from_an_earlier_period_stops_counting(client, test_db):
+	headers, _, _ = await register(client)
+	project_id = await _project(client, headers)
+	first = await _episode(client, headers, project_id, 1)
+	second = await _episode(client, headers, project_id, 2)
+	resp, _ = await _generate(client, headers, first)
+	assert resp.status_code == 202, resp.text
+
+	period_start, _ = _current_period_dates()
+	last_period = datetime.combine(period_start, time.min, tzinfo=timezone.utc) - timedelta(days=1)
+	await _finish_without_billing(test_db, first, last_period)
+
+	resp, _ = await _generate(client, headers, second)
+	assert resp.status_code == 202, resp.text
+
+
 @pytest.mark.asyncio
 async def test_quota_enforcement_off_still_holds_but_never_refuses(client, test_db, monkeypatch):
 	from src.config import settings
@@ -329,3 +379,36 @@ def test_worker_adds_to_an_existing_period_row(held_episode):
 
 	assert bill_generation_minutes(episode_id, 61.0, "openai") == 2
 	assert _minutes_used(user_id) == 7
+
+
+def test_the_worker_retries_a_failed_usage_write(monkeypatch):
+	from src.tasks import podcast_generation as pg
+	calls = []
+
+	def flaky(episode_id, duration, provider):
+		calls.append(provider)
+		if len(calls) < 3:
+			raise RuntimeError("database blip")
+		return 4
+
+	monkeypatch.setattr(pg, "bill_generation_minutes", flaky)
+	monkeypatch.setattr(pg.time, "sleep", lambda _s: None)
+
+	pg._bill_minutes("episode", 200.0, "openai")
+
+	assert calls == ["openai"] * 3
+
+
+def test_a_usage_write_that_keeps_failing_leaves_the_hold_and_keeps_the_audio(monkeypatch, caplog):
+	"""The run still succeeds; the hold left on the episode keeps counting."""
+	from src.tasks import podcast_generation as pg
+
+	def broken(*_args):
+		raise RuntimeError("database down")
+
+	monkeypatch.setattr(pg, "bill_generation_minutes", broken)
+	monkeypatch.setattr(pg.time, "sleep", lambda _s: None)
+
+	pg._bill_minutes("episode", 200.0, "elevenlabs")  # does not raise
+
+	assert "hold stays counted" in caplog.text

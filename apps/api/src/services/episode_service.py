@@ -27,6 +27,7 @@ from ..config import settings
 from ..tasks.rss_refresh import refresh_project_rss_feed
 from ..tasks.podcast_generation import held_distribution_workflow
 from .distribution_plan import plan_platforms
+from . import usage_service
 from .storage_service import StorageService
 from ..utils.datetime_utils import to_naive_utc
 
@@ -474,6 +475,9 @@ async def delete_episode(
 	# and finalize's UPDATE, so either the fresh key is collected here, or the
 	# task sees the row gone and absorbs the orphan itself (issue #366).
 	await db.refresh(episode, with_for_update=True)
+	# A run still going, or one whose billing failed, is recorded before its
+	# hold disappears with the row (pricing review, 2026-11-30).
+	await usage_service.record_hold_before_delete(db, episode)
 	composition_result = await db.execute(
 		select(EpisodeComposition)
 		.where(EpisodeComposition.episode_id == episode.id)

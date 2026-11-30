@@ -43,7 +43,8 @@ from src.tasks.s3_upload import (
     upload_to_s3_task,
 )
 from src.tasks.retry_utils import calculate_backoff
-from src.utils.pricing import is_tts_provider_allowed
+from src.engine.models import ConversationConfig
+from src.utils.pricing import estimated_billable_minutes, is_tts_provider_allowed, voice_speed
 from src.utils.validators import validate_uuid
 
 logger = logging.getLogger(__name__)
@@ -359,6 +360,30 @@ def _check_plan_allows_voice(db, user_id, provider: str) -> None:
         raise EngineError(f"The {tier} plan does not include {provider} voices")
 
 
+def _check_hold_covers_voice(episode_id: str, provider: str, tts_config: dict, conversation_config) -> None:
+    """Refuse, before any paid call, a voice that now needs more minutes than were held.
+
+    The hold was sized from the voice settings at dispatch; the voice (its
+    provider or speed) can be changed while the task waits in the queue.
+    """
+    with SyncSessionLocal() as db:
+        reserved = db.execute(
+            select(Episode.reserved_minutes).where(Episode.id == uuid_module.UUID(episode_id))
+        ).scalar_one_or_none()
+    if reserved is None:
+        return
+    try:
+        word_count = ConversationConfig.from_template_config(conversation_config).word_count
+    except ValueError:
+        word_count = None  # the script call refuses an invalid template itself
+    needed = estimated_billable_minutes(word_count, provider, voice_speed(provider, tts_config))
+    if needed > reserved:
+        raise EngineError(
+            "The episode's voice settings changed after generation started and now need "
+            f"about {needed} minutes, more than the {reserved} set aside; start the generation again"
+        )
+
+
 def _collect_sources(text_content: Optional[str], urls: Optional[List[str]]) -> List[str]:
     """The engine's text inputs: extracted/pasted text, then pending URLs.
 
@@ -395,6 +420,7 @@ def _run_native_engine(
         # refuse rather than silently generate without them.
         raise EngineError("Image and topic sources are not supported by the engine")
     user_id, tts_provider, tts_config, show = _load_native_inputs(episode_id)
+    _check_hold_covers_voice(episode_id, tts_provider, tts_config, conversation_config)
     conversation_config = _named_for_show(conversation_config, show)
     # Resolved before any paid call, so a misconfigured episode fails for free.
     VoiceConfig.from_tts_config(tts_config, provider=tts_provider)

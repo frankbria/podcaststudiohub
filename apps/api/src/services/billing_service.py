@@ -159,6 +159,18 @@ def _has_live_stripe_subscription(sub: BillingSubscription) -> bool:
 	return bool(sub.stripe_subscription_id) and sub.status != SubscriptionStatus.CANCELED
 
 
+def _charged_monthly_amount(stripe_sub: Any, price_id: str) -> Optional[Decimal]:
+	"""The amount Stripe will charge for ``price_id`` on this subscription, if
+	its answer says; the configured Price, not our catalog, is what is billed."""
+	if not isinstance(stripe_sub, dict):
+		return None
+	for item in (stripe_sub.get("items") or {}).get("data") or []:
+		price = item.get("price") or {}
+		if price.get("id") == price_id and price.get("unit_amount") is not None:
+			return Decimal(price["unit_amount"]) / 100
+	return None
+
+
 def _stripe_error_class() -> tuple:
 	"""The SDK's base error, for ``except``; an empty tuple matches nothing."""
 	error = getattr(getattr(_stripe_module, "error", None), "StripeError", None)
@@ -264,7 +276,11 @@ async def create_checkout_session(
 			**customer_args,
 		)
 		sub.stripe_customer_id = customer.id
-		await db.commit()
+		# Flushed, not committed: the row lock is held until the session exists,
+		# so a concurrent checkout can't list open sessions in between. If the
+		# session fails the id rolls back; the idempotency key returns the same
+		# customer on the retry.
+		await db.flush()
 		customer_id = customer.id
 
 	# Our record lags Stripe until the subscription webhook lands, so a
@@ -290,6 +306,7 @@ async def create_checkout_session(
 		metadata=metadata,
 		subscription_data={"metadata": metadata},
 	)
+	await db.commit()  # saves a new customer id and releases the row lock
 	return {"checkout_url": session.url}
 
 
@@ -398,7 +415,9 @@ async def change_subscription_tier(
 			# A downgrade's unused time becomes a credit on the next invoice.
 			change["proration_behavior"] = "create_prorations"
 		try:
-			_stripe_module.Subscription.modify(sub.stripe_subscription_id, **change)  # type: ignore[union-attr]
+			updated = _as_dict(
+				_stripe_module.Subscription.modify(sub.stripe_subscription_id, **change)  # type: ignore[union-attr]
+			)
 		except _stripe_error_class() as exc:
 			logger.warning("Plan change to %s for user %s refused by Stripe: %s", new_tier, user_id, exc)
 			raise HTTPException(
@@ -411,7 +430,9 @@ async def change_subscription_tier(
 		# Stripe confirms with customer.subscription.updated; reflect the
 		# change now so the user isn't left on the old plan meanwhile.
 		sub.tier = new_tier
-		sub.price_monthly = Decimal(str(PRICING_TIERS[new_tier]["price_monthly"]))
+		sub.price_monthly = _charged_monthly_amount(updated, price_id) or Decimal(
+			str(PRICING_TIERS[new_tier]["price_monthly"])
+		)
 		sub.auto_renew = True
 
 	sub.updated_at = utcnow()
@@ -505,7 +526,7 @@ async def process_webhook(
 	data = event.get("data", {}).get("object", {})
 
 	if event_type in ("customer.subscription.updated", "customer.subscription.created"):
-		await _handle_subscription_updated(db, _latest_subscription(data))
+		await _handle_subscription_updated(db, data, fetch_latest=True)
 	elif event_type == "customer.subscription.deleted":
 		await _handle_subscription_deleted(db, data)
 
@@ -577,23 +598,32 @@ def _is_other_subscription(sub: BillingSubscription, stripe_sub_id: Optional[str
 	)
 
 
-async def _handle_subscription_updated(db: AsyncSession, subscription_obj: Dict[str, Any]) -> None:
-	"""Update local subscription from Stripe data, including which plan it is."""
-	stripe_sub_id = subscription_obj.get("id")
+async def _handle_subscription_updated(
+	db: AsyncSession, subscription_obj: Dict[str, Any], fetch_latest: bool = False
+) -> None:
+	"""Update local subscription from Stripe data, including which plan it is.
+
+	With ``fetch_latest`` (webhooks), the event only names the subscription:
+	its current state is read from Stripe after the local row is locked, so
+	concurrent deliveries apply one after the other, each the latest state.
+	"""
 	customer_id = subscription_obj.get("customer")
-	stripe_status = subscription_obj.get("status", "active")
 
 	if not await _bootstrap_webhook_tenant(db, customer_id):
 		return
 
 	result = await db.execute(
-		select(BillingSubscription).where(
-			BillingSubscription.stripe_customer_id == customer_id
-		)
+		select(BillingSubscription)
+		.where(BillingSubscription.stripe_customer_id == customer_id)
+		.with_for_update()
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:
 		return
+	if fetch_latest:
+		subscription_obj = _latest_subscription(subscription_obj)
+	stripe_sub_id = subscription_obj.get("id")
+	stripe_status = subscription_obj.get("status", "active")
 	if (
 		sub.stripe_subscription_id == stripe_sub_id
 		and sub.status == SubscriptionStatus.CANCELED

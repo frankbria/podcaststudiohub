@@ -133,6 +133,18 @@ MIN_VOICE_SPEED = 0.25
 MAX_VOICE_SPEED = 4.0
 
 
+# Backends that apply a configured ``speed`` (engine.tts.openai); the others
+# ignore the key, so it must not change their estimate.
+SPEED_AWARE_TTS_PROVIDERS = ("openai",)
+
+
+def voice_speed(provider: Optional[str], config: Any) -> Optional[Any]:
+	"""The speaking-rate multiplier a voice configuration applies, if any."""
+	if provider not in SPEED_AWARE_TTS_PROVIDERS or not isinstance(config, dict):
+		return None
+	return config.get("speed")
+
+
 def estimated_billable_minutes(
 	word_count: Optional[int], provider: Optional[str], speed: Optional[float] = None
 ) -> int:

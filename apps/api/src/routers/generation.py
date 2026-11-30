@@ -22,7 +22,7 @@ from ..dependencies import get_current_user
 from ..engine.models import ConversationConfig
 from ..services import usage_service
 from ..services.distribution_plan import plan_platforms
-from ..utils.pricing import estimated_billable_minutes
+from ..utils.pricing import estimated_billable_minutes, voice_speed
 from ..tasks.podcast_generation import generate_podcast_task
 from ..tasks.callbacks import on_workflow_failure
 
@@ -187,18 +187,10 @@ def _tts_provider(episode: Episode) -> str:
     return tts.provider if tts is not None else "openai"
 
 
-# Backends that apply a configured ``speed`` (engine.tts.openai); the others
-# ignore the key, so it must not shrink their estimate.
-_SPEED_AWARE_PROVIDERS = ("openai",)
-
-
 def _voice_speed(episode: Episode):
     """The configured speaking-rate multiplier, where the voice applies one."""
     tts = _effective_tts_config(episode)
-    if tts is None or tts.provider not in _SPEED_AWARE_PROVIDERS:
-        return None
-    config = tts.config if isinstance(tts.config, dict) else {}
-    return config.get("speed")
+    return voice_speed(tts.provider, tts.config) if tts is not None else None
 
 
 def _billable_minutes(episode: Episode, provider: str) -> int:

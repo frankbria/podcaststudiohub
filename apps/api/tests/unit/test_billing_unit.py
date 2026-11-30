@@ -925,6 +925,103 @@ class TestChangeSubscriptionTier:
 		assert sub.tier == "pro"  # paid through the period; the webhook ends it
 
 
+class TestRoundFourGuards:
+	"""Third-party review, round 4 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_a_plan_change_records_the_price_stripe_charges(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""The configured Price, not our catalog, is what the customer pays."""
+		from decimal import Decimal
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {
+			"items": {"data": [{"price": {"id": "price_pro_test", "unit_amount": 5900}}]}
+		}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_amt", "sub_amt", "creator")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert sub.price_monthly == Decimal("59")
+
+	@pytest.mark.asyncio
+	async def test_a_plan_change_without_a_stripe_amount_uses_the_catalog(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		from decimal import Decimal
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.modify.return_value = {"items": {"data": []}}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_cat", "sub_cat", "creator")
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		assert sub.price_monthly == Decimal("49")
+
+	@pytest.mark.asyncio
+	async def test_a_failed_checkout_does_not_keep_a_half_made_customer(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""The new customer id is saved with the session, not before it, so
+		the row stays locked across the whole checkout."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.checkout.Session.create.side_effect = RuntimeError("stripe down")
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+		await test_db.commit()
+		commits = []
+		real_commit = test_db.commit
+
+		async def _commit():
+			commits.append("commit")
+			await real_commit()
+
+		monkeypatch.setattr(test_db, "commit", _commit)
+
+		with pytest.raises(RuntimeError):
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		# Nothing committed: the request's rollback drops the customer id, and
+		# the idempotency key hands back the same customer on the next try.
+		assert commits == []
+
+	@pytest.mark.asyncio
+	async def test_a_webhook_locks_the_row_before_reading_stripe(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Two deliveries for one customer apply one after the other, each
+		with the state Stripe has once it holds the lock."""
+		construct_event = MagicMock(return_value={
+			"type": "customer.subscription.updated",
+			"data": {"object": {"id": "sub_lock", "customer": "cus_lock", "status": "active"}},
+		})
+		bs, _ = _enable_stripe(monkeypatch, construct_event)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		sub = await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+		sub.stripe_customer_id = "cus_lock"
+		await test_db.commit()
+
+		order = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				order.append("lock")
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+		retrieve = bs._stripe_module.Subscription.retrieve
+		inner = retrieve.side_effect
+		retrieve.side_effect = lambda sid: order.append("retrieve") or inner(sid)
+
+		await bs.process_webhook(test_db, b"{}", "sig", "whsec_test")
+
+		assert order[:2] == ["lock", "retrieve"]
+
+
 class TestCancelCallsStripe:
 	@pytest.mark.asyncio
 	async def test_at_period_end(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:

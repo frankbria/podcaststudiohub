@@ -291,6 +291,64 @@ async def test_regenerating_records_the_last_runs_unbilled_hold(client, test_db)
 	assert used == 14
 
 
+async def _minutes_used_now(test_db, user_id):
+	period_start, _ = _current_period_dates()
+	return (await test_db.execute(
+		select(BillingUsage.minutes_used).where(
+			BillingUsage.user_id == uuid.UUID(user_id), BillingUsage.period_start == period_start
+		)
+	)).scalar_one_or_none() or 0
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_episode_mid_run_records_its_hold(client, test_db):
+	"""The worker bills by episode id, so a deleted episode's run is never
+	billed; its hold is recorded as usage instead."""
+	headers, user_id, _ = await register(client)
+	episode_id = await _episode(client, headers, await _project(client, headers))
+	resp, _ = await _generate(client, headers, episode_id)
+	assert resp.status_code == 202, resp.text
+
+	resp = await client.delete(f"/episodes/{episode_id}", headers=headers)
+
+	assert resp.status_code == 204, resp.text
+	assert await _minutes_used_now(test_db, user_id) == 14
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_unbilled_finished_episode_records_its_hold(client, test_db):
+	headers, user_id, _ = await register(client)
+	episode_id = await _episode(client, headers, await _project(client, headers))
+	resp, _ = await _generate(client, headers, episode_id)
+	assert resp.status_code == 202, resp.text
+	await _finish_without_billing(test_db, episode_id, datetime.now(timezone.utc))
+
+	resp = await client.delete(f"/episodes/{episode_id}", headers=headers)
+
+	assert resp.status_code == 204, resp.text
+	assert await _minutes_used_now(test_db, user_id) == 14
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_episode_with_no_live_hold_records_nothing(client, test_db):
+	"""A draft, or a hold from an earlier month, is not this month's usage."""
+	headers, user_id, _ = await register(client)
+	project_id = await _project(client, headers)
+	draft = await _episode(client, headers, project_id, 1)
+	old = await _episode(client, headers, project_id, 2)
+	resp, _ = await _generate(client, headers, old)
+	assert resp.status_code == 202, resp.text
+	period_start, _ = _current_period_dates()
+	last_period = datetime.combine(period_start, time.min, tzinfo=timezone.utc) - timedelta(days=1)
+	await _finish_without_billing(test_db, old, last_period)
+
+	for episode_id in (draft, old):
+		resp = await client.delete(f"/episodes/{episode_id}", headers=headers)
+		assert resp.status_code == 204, resp.text
+
+	assert await _minutes_used_now(test_db, user_id) == 0
+
+
 @pytest.mark.asyncio
 async def test_a_slow_voice_holds_more_minutes(client, test_db):
 	"""At half speed the same script takes twice as long to say."""
@@ -497,3 +555,30 @@ def test_a_usage_write_that_keeps_failing_leaves_the_hold_and_keeps_the_audio(mo
 	pg._bill_minutes("episode", 200.0, "elevenlabs")  # does not raise
 
 	assert "hold stays counted" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Worker: the hold must still cover the voice when the task runs
+# ---------------------------------------------------------------------------
+
+
+def test_the_worker_refuses_a_voice_slowed_after_the_hold(held_episode):
+	"""The hold (14 minutes) was sized at normal speed; half speed needs 27."""
+	from src.engine import EngineError
+	from src.tasks.podcast_generation import _check_hold_covers_voice
+	_, episode_id = held_episode
+	with pytest.raises(EngineError, match="start the generation again"):
+		_check_hold_covers_voice(episode_id, "openai", {"speed": 0.5}, {})
+
+
+def test_the_worker_runs_when_the_hold_still_covers_the_voice(held_episode):
+	from src.tasks.podcast_generation import _check_hold_covers_voice
+	_, episode_id = held_episode
+	_check_hold_covers_voice(episode_id, "openai", {"speed": 1.0}, {})
+	_check_hold_covers_voice(episode_id, "edge", {"speed": 0.25}, {})  # edge ignores speed
+
+
+def test_the_worker_does_not_check_a_run_with_no_hold():
+	"""Runs queued before minute metering carry no hold."""
+	from src.tasks.podcast_generation import _check_hold_covers_voice
+	_check_hold_covers_voice(str(uuid.uuid4()), "elevenlabs", {}, {})

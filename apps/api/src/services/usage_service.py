@@ -353,3 +353,29 @@ async def reserve_generation_minutes(
 			)
 	episode.reserved_minutes = minutes
 	return folded
+
+
+async def record_hold_before_delete(db: AsyncSession, episode: Episode) -> int:
+	"""Record an episode's outstanding hold as usage before the row is deleted.
+
+	The hold is the only record of a run that is still going (the worker bills
+	by episode id, so a deleted row is never billed) or of a finished run this
+	period whose billing write failed. Without this, deleting the episode
+	would give those minutes back. The caller holds the episode row locked and
+	commits. Returns the minutes recorded.
+	"""
+	minutes = episode.reserved_minutes
+	if not minutes or episode.generation_status in RELEASED_GENERATION_STATUSES:
+		return 0
+	period = _current_period_dates()
+	if (
+		episode.generation_status in FINISHED_GENERATION_STATUSES
+		and not _is_unbilled_hold(episode, period[0])
+	):
+		return 0  # an earlier period's hold, already outside this month's count
+	usage = await _get_or_create_usage(
+		db, episode.user_id, episode.tenant_id, period, for_update=True
+	)
+	usage.minutes_used = (usage.minutes_used or 0) + int(minutes)
+	episode.reserved_minutes = None
+	return int(minutes)

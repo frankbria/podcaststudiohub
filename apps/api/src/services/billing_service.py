@@ -196,7 +196,12 @@ def _expire_open_checkout_sessions(customer_id: str) -> None:
 		_stripe_module.checkout.Session.list(customer=customer_id, status="open", limit=100)  # type: ignore[union-attr]
 	)
 	for session in sessions.get("data") or []:
-		_stripe_module.checkout.Session.expire(session["id"])  # type: ignore[union-attr]
+		try:
+			_stripe_module.checkout.Session.expire(session["id"])  # type: ignore[union-attr]
+		except _stripe_error_class() as exc:
+			# Completed (or expired) since it was listed: no longer payable, and a
+			# completed one shows up in the live-subscription check that follows.
+			logger.info("Checkout session %s could not be expired: %s", session["id"], exc)
 
 
 def _tier_rank(tier: Any) -> float:
@@ -283,17 +288,19 @@ async def create_checkout_session(
 		await db.flush()
 		customer_id = customer.id
 
+	# Two open checkout sessions could both be paid before the first webhook
+	# lands, starting two separately billed subscriptions; only the newest
+	# session stays payable. They are closed first, so none can be paid after
+	# the check below.
+	_expire_open_checkout_sessions(customer_id)
 	# Our record lags Stripe until the subscription webhook lands, so a
-	# checkout just completed is checked for in Stripe itself.
+	# checkout just completed (before or during the expiry above) is checked
+	# for in Stripe itself.
 	if _customer_has_live_stripe_subscription(customer_id):
 		raise HTTPException(
 			status_code=status.HTTP_409_CONFLICT,
 			detail="You already have a paid plan; change it instead of checking out again.",
 		)
-	# Two open checkout sessions could both be paid before the first webhook
-	# lands, starting two separately billed subscriptions; only the newest
-	# session stays payable.
-	_expire_open_checkout_sessions(customer_id)
 
 	metadata = {"user_id": str(user_id), "tier": tier}
 	session = _stripe_module.checkout.Session.create(  # type: ignore[union-attr]
@@ -399,13 +406,18 @@ async def change_subscription_tier(
 		stripe_sub = _as_dict(
 			_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
 		)
-		item_id = stripe_sub["items"]["data"][0]["id"]
+		item = stripe_sub["items"]["data"][0]
+		item_id = item["id"]
+		# Stripe's current plan, not our record, which lags it until the
+		# webhook lands: a change it already made must not turn an upgrade
+		# into an unpaid "downgrade".
+		current_tier = tier_for_price_id((item.get("price") or {}).get("id")) or sub.tier
 		change: Dict[str, Any] = {
 			"items": [{"id": item_id, "price": price_id}],
 			"cancel_at_period_end": False,
 			"metadata": {"user_id": str(user_id), "tier": new_tier},
 		}
-		if _tier_rank(new_tier) > _tier_rank(sub.tier):
+		if _tier_rank(new_tier) > _tier_rank(current_tier):
 			# Invoice and charge the prorated difference now, and leave the
 			# subscription unchanged if that payment fails, so a higher plan is
 			# never granted before it is paid for.

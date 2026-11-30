@@ -1022,6 +1022,67 @@ class TestRoundFourGuards:
 		assert order[:2] == ["lock", "retrieve"]
 
 
+class TestRoundFiveGuards:
+	"""Third-party review, round 5 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_an_upgrade_is_judged_from_stripes_plan_not_ours(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Stripe already moved the user to Creator; our record still says
+		Pro. Asking for Pro again is an upgrade and is charged first."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_creator_test"}}]}
+		}
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_lagup", "sub_lagup", "pro")
+
+		await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		kwargs = bs._stripe_module.Subscription.modify.call_args.kwargs
+		assert kwargs["proration_behavior"] == "always_invoice"
+		assert kwargs["payment_behavior"] == "error_if_incomplete"
+
+	@pytest.mark.asyncio
+	async def test_open_sessions_close_before_the_live_subscription_check(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A session paid while we look would otherwise slip past both checks."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		stripe = bs._stripe_module
+		stripe.checkout.Session.list.return_value = {"data": [{"id": "cs_old"}]}
+		order = MagicMock()
+		order.attach_mock(stripe.checkout.Session.expire, "expire")
+		order.attach_mock(stripe.Subscription.list, "subscriptions")
+		order.attach_mock(stripe.checkout.Session.create, "create")
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert [c[0] for c in order.mock_calls] == ["expire", "subscriptions", "create"]
+
+	@pytest.mark.asyncio
+	async def test_a_session_paid_during_expiry_is_caught_as_a_live_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		stripe = bs._stripe_module
+		stripe.checkout.Session.list.return_value = {"data": [{"id": "cs_paid"}]}
+		stripe.checkout.Session.expire.side_effect = stripe.error.StripeError("session is complete")
+		stripe.Subscription.list.return_value = {"data": [{"id": "sub_just_paid", "status": "active"}]}
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 409
+		stripe.checkout.Session.create.assert_not_called()
+
+
 class TestCancelCallsStripe:
 	@pytest.mark.asyncio
 	async def test_at_period_end(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:

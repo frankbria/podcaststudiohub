@@ -1316,6 +1316,26 @@ class TestWebhookMapsPriceToPlan:
 		assert "second paid subscription sub_second" in caplog.text
 
 	@pytest.mark.asyncio
+	async def test_a_replacement_is_applied_when_stripe_says_the_old_one_ended(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""The replacement's event can beat the old subscription's deletion event."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_repl", "sub_old", tier="pro")
+		bs._stripe_module.Subscription.retrieve.side_effect = (
+			lambda sid: {"id": sid, "status": "canceled"} if sid == "sub_old" else {}
+		)
+		obj = self._sub_obj("cus_repl", "price_creator_test", unit_amount=2500)
+		obj["id"] = "sub_new"
+
+		await bs._handle_subscription_updated(test_db, obj)
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_old", "customer": "cus_repl"})
+
+		await test_db.refresh(sub)
+		assert sub.stripe_subscription_id == "sub_new"
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
 	async def test_another_subscription_ending_leaves_the_plan(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:

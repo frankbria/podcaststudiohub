@@ -638,6 +638,23 @@ _PLAN_GRANTING_STATUSES = ("active", "trialing", "past_due")
 _PLAN_ENDING_STATUSES = ("canceled", "incomplete_expired", "unpaid")
 
 
+def _stripe_subscription_has_ended(subscription_id: Optional[str]) -> bool:
+	"""True when Stripe says this subscription has ended for good.
+
+	Lets a replacement subscription be applied when its event arrives before
+	the old one's deletion event. Anything short of a clear "ended" (an error,
+	a missing status) keeps the old subscription in charge.
+	"""
+	if not subscription_id:
+		return False
+	try:
+		current = _as_dict(_stripe_module.Subscription.retrieve(subscription_id))  # type: ignore[union-attr]
+	except _stripe_error_class() as exc:
+		logger.warning("Could not read subscription %s from Stripe: %s", subscription_id, exc)
+		return False
+	return isinstance(current, dict) and current.get("status") in _STRIPE_ENDED_STATUSES
+
+
 def _is_other_subscription(sub: BillingSubscription, stripe_sub_id: Optional[str]) -> bool:
 	"""True when the event is about a subscription other than the live one we track."""
 	return (
@@ -684,7 +701,10 @@ async def _handle_subscription_updated(
 			"Ignoring a late %s event for ended subscription %s", stripe_status, stripe_sub_id
 		)
 		return
-	if _is_other_subscription(sub, stripe_sub_id):
+	if _is_other_subscription(sub, stripe_sub_id) and not (
+		stripe_status in _PLAN_GRANTING_STATUSES
+		and _stripe_subscription_has_ended(sub.stripe_subscription_id)
+	):
 		if stripe_status in _PLAN_GRANTING_STATUSES:
 			logger.error(
 				"Customer %s has a second paid subscription %s while %s is live; "

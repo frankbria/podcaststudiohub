@@ -358,3 +358,32 @@ class TestCalculateOverageCost:
 			db, uuid4(), today.replace(day=1), today
 		)
 		assert cost == Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# reserve_generation_minutes
+# ---------------------------------------------------------------------------
+
+class TestReserveGenerationMinutes:
+	@pytest.mark.asyncio
+	async def test_decides_the_month_once(self, monkeypatch):
+		"""A month rolling over mid-reservation must not make the usage-row
+		insert and its locked re-select look at different months."""
+		from src.services import usage_service
+		periods = MagicMock(side_effect=[(date(2026, 11, 1), date(2026, 12, 1))])
+		monkeypatch.setattr(usage_service, "_current_period_dates", periods)
+		db = _mock_db()
+		usage = _make_usage(minutes_used=0)
+		db.execute.side_effect = [
+			MagicMock(),  # ON CONFLICT DO NOTHING insert
+			MagicMock(scalar_one=MagicMock(return_value=usage)),  # locked re-select
+			MagicMock(scalar_one_or_none=MagicMock(return_value=_make_subscription("free"))),
+			MagicMock(scalar_one=MagicMock(return_value=0)),  # minutes held in flight
+		]
+		episode = MagicMock(reserved_minutes=None, generation_status="draft", task_started_at=None)
+
+		folded = await usage_service.reserve_generation_minutes(db, uuid4(), uuid4(), episode, 14)
+
+		assert folded == 0
+		assert episode.reserved_minutes == 14
+		periods.assert_called_once()

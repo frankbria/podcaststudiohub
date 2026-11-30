@@ -102,6 +102,15 @@ class TestMinutePricing:
 		assert estimated_billable_minutes(None, "gemini") == 14  # engine default
 		assert estimated_billable_minutes(100, "edge") == 1
 
+	def test_estimate_follows_the_voice_speed(self):
+		from src.utils.pricing import estimated_billable_minutes
+		# The slowest allowed voice says 2000 words in 4x the time.
+		assert estimated_billable_minutes(2000, "openai", 0.25) == 54
+		assert estimated_billable_minutes(2000, "openai", 2.0) == 7
+		# Out-of-range or unreadable speeds fall back to the nearest bound / 1.0.
+		assert estimated_billable_minutes(2000, "openai", 0.01) == 54
+		assert estimated_billable_minutes(2000, "openai", "fast") == 14
+
 	def test_billing_from_duration(self):
 		from src.utils.pricing import billable_minutes_for_duration
 		assert billable_minutes_for_duration(60.0, "openai") == 1
@@ -409,6 +418,7 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 			modify=MagicMock(),
 			cancel=MagicMock(),
 			retrieve=MagicMock(return_value={"items": {"data": [{"id": "si_1"}]}}),
+			list=MagicMock(return_value={"data": []}),
 		),
 	)
 	monkeypatch.setattr(bs, "_STRIPE_AVAILABLE", True)
@@ -767,6 +777,29 @@ class TestCheckoutUsesStripePrice:
 		assert [c.args for c in sessions.expire.call_args_list] == [("cs_old_1",), ("cs_old_2",)]
 
 
+	@pytest.mark.asyncio
+	async def test_a_subscription_stripe_has_but_we_have_not_seen_is_409(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""A checkout just completed exists in Stripe before its webhook
+		updates our record; a second checkout then must not start."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.list.return_value = {
+			"data": [{"id": "sub_old", "status": "canceled"}, {"id": "sub_new", "status": "active"}]
+		}
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_lag", None, tier=None)
+		user_id, tenant_id = sub.user_id, sub.tenant_id
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.list.assert_called_once_with(
+			customer="cus_lag", status="all", limit=100
+		)
+		bs._stripe_module.checkout.Session.create.assert_not_called()
+
+
 class TestChangeSubscriptionTier:
 	@pytest.mark.asyncio
 	async def test_without_stripe_dev_sets_the_plan(self, test_db, client) -> None:
@@ -1030,6 +1063,20 @@ class TestWebhookMapsPriceToPlan:
 		assert sub.status == "active"
 
 		await bs._handle_subscription_deleted(test_db, {"id": "sub_live", "customer": "cus_h8"})
+		await test_db.refresh(sub)
+		assert sub.tier == "free"
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_a_late_active_event_does_not_restore_an_ended_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_late", "sub_hook", tier="pro")
+		await bs._handle_subscription_deleted(test_db, {"id": "sub_hook", "customer": "cus_late"})
+
+		await bs._handle_subscription_updated(test_db, self._sub_obj("cus_late", "price_pro_test"))
+
 		await test_db.refresh(sub)
 		assert sub.tier == "free"
 		assert sub.status == "canceled"

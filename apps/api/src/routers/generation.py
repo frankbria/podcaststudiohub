@@ -172,13 +172,26 @@ def _conversation_config(episode: Episode):
     return None
 
 
-def _tts_provider(episode: Episode) -> str:
-    """The voice provider the worker will use: the episode's TTS configuration,
-    else the project default, else openai (``_load_native_inputs``)."""
+def _effective_tts_config(episode: Episode):
+    """The TTS configuration the worker will use: the episode's, else the
+    project default, else none (openai's defaults, ``_load_native_inputs``)."""
     tts = episode.tts_config
     if tts is None and episode.project is not None:
         tts = episode.project.default_tts_config
+    return tts
+
+
+def _tts_provider(episode: Episode) -> str:
+    """The voice provider the worker will use."""
+    tts = _effective_tts_config(episode)
     return tts.provider if tts is not None else "openai"
+
+
+def _voice_speed(episode: Episode):
+    """The configured speaking-rate multiplier, if the voice sets one."""
+    tts = _effective_tts_config(episode)
+    config = tts.config if tts is not None and isinstance(tts.config, dict) else {}
+    return config.get("speed")
 
 
 def _billable_minutes(episode: Episode, provider: str) -> int:
@@ -189,7 +202,7 @@ def _billable_minutes(episode: Episode, provider: str) -> int:
         # An invalid template fails in the worker before any paid call; hold
         # the default length meanwhile rather than refusing here.
         word_count = None
-    return estimated_billable_minutes(word_count, provider)
+    return estimated_billable_minutes(word_count, provider, _voice_speed(episode))
 
 
 def _check_source_size(text_content: list) -> None:
@@ -198,7 +211,8 @@ def _check_source_size(text_content: list) -> None:
     Checked here, before anything is queued or paid for, for the text the API
     already has; the engine checks again once pending URLs are fetched.
     """
-    total = sum(len(text) for text in text_content)
+    # Measured exactly as the engine joins them (engine.script.generate_script).
+    total = len("\n\n".join(t.strip() for t in text_content if t and t.strip()))
     limit = settings.ENGINE_MAX_SOURCE_CHARS
     if total > limit:
         raise HTTPException(
@@ -284,9 +298,13 @@ async def _enqueue_generation(
     # Held in the same transaction as 'queued', under a lock on the user's
     # usage row, so concurrent starts cannot overrun the plan (402 when over).
     prior_reserved = episode.reserved_minutes
-    await usage_service.reserve_generation_minutes(
+    folded = await usage_service.reserve_generation_minutes(
         db, user.id, user.tenant_id, episode, minutes
     )
+    if folded:
+        # The previous run's unbilled hold is now recorded as usage; never
+        # restore it as a hold too.
+        prior_reserved = None
 
     new_task_id = str(uuid4())
     episode.generation_status = "queued"

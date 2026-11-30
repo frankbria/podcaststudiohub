@@ -265,6 +265,55 @@ async def test_an_unbilled_hold_from_an_earlier_period_stops_counting(client, te
 
 
 @pytest.mark.asyncio
+async def test_regenerating_records_the_last_runs_unbilled_hold(client, test_db):
+	"""Overwriting a hold that is the only record of finished audio would
+	erase that usage; it is recorded first."""
+	headers, user_id, _ = await register(client)
+	upgrade = await client.patch(
+		"/billing/subscription", headers=headers, json={"action": "upgrade", "tier": "creator"}
+	)
+	assert upgrade.status_code == 200, upgrade.text
+	episode_id = await _episode(client, headers, await _project(client, headers))
+	resp, _ = await _generate(client, headers, episode_id)
+	assert resp.status_code == 202, resp.text
+	await _finish_without_billing(test_db, episode_id, datetime.now(timezone.utc))
+
+	resp, _ = await _generate(client, headers, episode_id)
+
+	assert resp.status_code == 202, resp.text
+	assert await _reserved(test_db, episode_id) == 14
+	period_start, _ = _current_period_dates()
+	used = (await test_db.execute(
+		select(BillingUsage.minutes_used).where(
+			BillingUsage.user_id == uuid.UUID(user_id), BillingUsage.period_start == period_start
+		)
+	)).scalar_one()
+	assert used == 14
+
+
+@pytest.mark.asyncio
+async def test_a_slow_voice_holds_more_minutes(client, test_db):
+	"""At half speed the same script takes twice as long to say."""
+	headers, _, _ = await register(client)
+	upgrade = await client.patch(
+		"/billing/subscription", headers=headers, json={"action": "upgrade", "tier": "creator"}
+	)
+	assert upgrade.status_code == 200, upgrade.text
+	episode_id = await _episode(client, headers, await _project(client, headers))
+	tts_id = await _create_tts_config(client, headers, "openai", {
+		"model": "gpt-4o-mini-tts", "voice_1": "echo", "voice_2": "shimmer", "speed": 0.5,
+	})
+	resp = await client.put(f"/episodes/{episode_id}", headers=headers, json={"tts_config_id": tts_id})
+	assert resp.status_code == 200, resp.text
+
+	resp, _ = await _generate(client, headers, episode_id)
+
+	assert resp.status_code == 202, resp.text
+	# 2000 words at 75 wpm -> 27 minutes.
+	assert await _reserved(test_db, episode_id) == 27
+
+
+@pytest.mark.asyncio
 async def test_quota_enforcement_off_still_holds_but_never_refuses(client, test_db, monkeypatch):
 	from src.config import settings
 	monkeypatch.setattr(settings, "BILLING_ENFORCEMENT_ENABLED", False)
@@ -308,6 +357,18 @@ async def test_oversized_source_is_refused_before_dispatch(client, monkeypatch):
 	assert resp.status_code == 400, resp.text
 	assert "characters" in resp.json()["detail"]
 	dispatch.assert_not_called()
+
+
+def test_source_size_counts_the_separators_the_engine_adds(monkeypatch):
+	from fastapi import HTTPException
+	from src.config import settings
+	from src.routers.generation import _check_source_size
+	monkeypatch.setattr(settings, "ENGINE_MAX_SOURCE_CHARS", 101)
+
+	with pytest.raises(HTTPException) as exc:
+		_check_source_size(["a" * 50, "b" * 50])  # joined: 102 characters
+	assert exc.value.status_code == 400
+	_check_source_size(["a" * 50, "b" * 49])  # joined: 101
 
 
 # ---------------------------------------------------------------------------

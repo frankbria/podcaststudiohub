@@ -128,10 +128,27 @@ def minute_multiplier(provider: Optional[str]) -> int:
 	return PREMIUM_MINUTE_MULTIPLIER if provider in PREMIUM_TTS_PROVIDERS else 1
 
 
-def estimated_billable_minutes(word_count: Optional[int], provider: Optional[str]) -> int:
-	"""Allowance minutes to hold for an episode before it is generated."""
+# Voice speed bounds accepted for a TTS configuration (schemas.tts_configuration).
+MIN_VOICE_SPEED = 0.25
+MAX_VOICE_SPEED = 4.0
+
+
+def estimated_billable_minutes(
+	word_count: Optional[int], provider: Optional[str], speed: Optional[float] = None
+) -> int:
+	"""Allowance minutes to hold for an episode before it is generated.
+
+	``speed`` is the voice's speaking-rate multiplier where the configuration
+	sets one: at 0.5 the same script takes twice as long to say.
+	"""
 	words = word_count if word_count and word_count > 0 else DEFAULT_WORD_COUNT
-	return max(1, math.ceil(words / WORDS_PER_MINUTE)) * minute_multiplier(provider)
+	try:
+		rate = float(speed) if speed is not None else 1.0
+	except (TypeError, ValueError):
+		rate = 1.0
+	rate = min(max(rate, MIN_VOICE_SPEED), MAX_VOICE_SPEED)
+	audio_minutes = math.ceil(words / (WORDS_PER_MINUTE * rate))
+	return max(1, audio_minutes) * minute_multiplier(provider)
 
 
 def billable_minutes_for_duration(duration_seconds: float, provider: Optional[str]) -> int:

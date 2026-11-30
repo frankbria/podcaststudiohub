@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -45,9 +45,20 @@ def _current_period_dates() -> tuple[date, date]:
 	return start, end
 
 
-async def _get_or_create_usage(db: AsyncSession, user_id: UUID, tenant_id: UUID) -> BillingUsage:
-	"""Return usage record for the current period, creating one if needed."""
-	period_start, period_end = _current_period_dates()
+async def _get_or_create_usage(
+	db: AsyncSession,
+	user_id: UUID,
+	tenant_id: UUID,
+	period: Optional[tuple[date, date]] = None,
+	for_update: bool = False,
+) -> BillingUsage:
+	"""Return usage record for the current period, creating one if needed.
+
+	``period`` pins the month, for a caller that has already decided it, so a
+	month rolling over mid-call cannot make the two statements disagree.
+	``for_update`` locks the row.
+	"""
+	period_start, period_end = period or _current_period_dates()
 
 	# Concurrency-safe first-touch insert: ON CONFLICT DO NOTHING means two
 	# concurrent requests for the same (user_id, period_start) can never create
@@ -64,12 +75,13 @@ async def _get_or_create_usage(db: AsyncSession, user_id: UUID, tenant_id: UUID)
 	)
 
 	# Re-select the guaranteed-present row (either ours or the concurrent winner's).
-	result = await db.execute(
-		select(BillingUsage).where(
-			BillingUsage.user_id == user_id,
-			BillingUsage.period_start == period_start,
-		)
+	query = select(BillingUsage).where(
+		BillingUsage.user_id == user_id,
+		BillingUsage.period_start == period_start,
 	)
+	if for_update:
+		query = query.with_for_update()
+	result = await db.execute(query)
 	return result.scalar_one()
 
 
@@ -258,10 +270,29 @@ async def check_tts_provider(db: AsyncSession, user_id: UUID, provider: str) -> 
 		)
 
 
-async def _minutes_in_flight(db: AsyncSession, user_id: UUID, exclude_episode_id=None) -> int:
+def _period_start_at(period_start: date) -> datetime:
+	return datetime.combine(period_start, time.min, tzinfo=timezone.utc)
+
+
+def _is_unbilled_hold(episode: Episode, period_start: date) -> bool:
+	"""A hold left on a finished run this period: its billing write failed, so
+	the hold is the only record of that audio."""
+	started = episode.task_started_at
+	return (
+		bool(episode.reserved_minutes)
+		and episode.generation_status in FINISHED_GENERATION_STATUSES
+		and started is not None
+		and started.astimezone(timezone.utc) >= _period_start_at(period_start)
+	)
+
+
+async def _minutes_in_flight(
+	db: AsyncSession, user_id: UUID, exclude_episode_id=None, period_start: Optional[date] = None
+) -> int:
 	"""Minutes held by this user's generations that are still running."""
-	period_start, _ = _current_period_dates()
-	period_start_at = datetime.combine(period_start, time.min, tzinfo=timezone.utc)
+	if period_start is None:
+		period_start, _ = _current_period_dates()
+	period_start_at = _period_start_at(period_start)
 	query = select(func.coalesce(func.sum(Episode.reserved_minutes), 0)).where(
 		Episode.user_id == user_id,
 		Episode.reserved_minutes.is_not(None),
@@ -279,7 +310,7 @@ async def _minutes_in_flight(db: AsyncSession, user_id: UUID, exclude_episode_id
 
 async def reserve_generation_minutes(
 	db: AsyncSession, user_id: UUID, tenant_id: UUID, episode: Episode, minutes: int
-) -> None:
+) -> int:
 	"""Hold ``minutes`` for a generation about to start, or raise 402.
 
 	Locks the user's usage row for the current period, so two generations
@@ -287,25 +318,28 @@ async def reserve_generation_minutes(
 	the last of the allowance. The caller commits (with the episode's queued
 	status) and so releases the lock. The hold lives on the episode; the worker
 	bills the real length and clears it (``tasks.minute_metering``).
+
+	Regenerating an episode whose last run was never billed first records that
+	run's hold as usage, so overwriting the hold cannot erase it. Returns the
+	minutes so recorded (0 when there were none).
 	"""
-	await _get_or_create_usage(db, user_id, tenant_id)
-	period_start, _ = _current_period_dates()
-	usage = (
-		await db.execute(
-			select(BillingUsage)
-			.where(
-				BillingUsage.user_id == user_id,
-				BillingUsage.period_start == period_start,
-			)
-			.with_for_update()
-		)
-	).scalar_one()
+	period = _current_period_dates()
+	period_start = period[0]
+	usage = await _get_or_create_usage(db, user_id, tenant_id, period, for_update=True)
+
+	folded = 0
+	if _is_unbilled_hold(episode, period_start):
+		folded = int(episode.reserved_minutes)
+		usage.minutes_used = (usage.minutes_used or 0) + folded
+		episode.reserved_minutes = None
 
 	from ..config import settings
 	tier = await _get_user_tier(db, user_id)
 	limit = get_tier_limit(tier, "minutes_per_month")
 	if settings.BILLING_ENFORCEMENT_ENABLED and limit is not None:
-		held = await _minutes_in_flight(db, user_id, exclude_episode_id=episode.id)
+		held = await _minutes_in_flight(
+			db, user_id, exclude_episode_id=episode.id, period_start=period_start
+		)
 		remaining = limit - usage.minutes_used - held
 		if minutes > remaining:
 			raise HTTPException(
@@ -318,3 +352,4 @@ async def reserve_generation_minutes(
 				),
 			)
 	episode.reserved_minutes = minutes
+	return folded

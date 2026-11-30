@@ -165,6 +165,20 @@ def _stripe_error_class() -> tuple:
 	return (error,) if isinstance(error, type) else ()
 
 
+# Stripe subscription statuses that can never become active again.
+_STRIPE_ENDED_STATUSES = ("canceled", "incomplete_expired")
+
+
+def _customer_has_live_stripe_subscription(customer_id: str) -> bool:
+	subscriptions = _as_dict(
+		_stripe_module.Subscription.list(customer=customer_id, status="all", limit=100)  # type: ignore[union-attr]
+	)
+	return any(
+		item.get("status") not in _STRIPE_ENDED_STATUSES
+		for item in subscriptions.get("data") or []
+	)
+
+
 def _expire_open_checkout_sessions(customer_id: str) -> None:
 	sessions = _as_dict(
 		_stripe_module.checkout.Session.list(customer=customer_id, status="open", limit=100)  # type: ignore[union-attr]
@@ -240,6 +254,13 @@ async def create_checkout_session(
 		await db.commit()
 		customer_id = customer.id
 
+	# Our record lags Stripe until the subscription webhook lands, so a
+	# checkout just completed is checked for in Stripe itself.
+	if _customer_has_live_stripe_subscription(customer_id):
+		raise HTTPException(
+			status_code=status.HTTP_409_CONFLICT,
+			detail="You already have a paid plan; change it instead of checking out again.",
+		)
 	# Two open checkout sessions could both be paid before the first webhook
 	# lands, starting two separately billed subscriptions; only the newest
 	# session stays payable.
@@ -543,6 +564,17 @@ async def _handle_subscription_updated(db: AsyncSession, subscription_obj: Dict[
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:
+		return
+	if (
+		sub.stripe_subscription_id == stripe_sub_id
+		and sub.status == SubscriptionStatus.CANCELED
+		and stripe_status not in _STRIPE_ENDED_STATUSES
+	):
+		# A Stripe subscription that has ended never resumes, so this is an
+		# older event delivered late; applying it would restore the plan.
+		logger.info(
+			"Ignoring a late %s event for ended subscription %s", stripe_status, stripe_sub_id
+		)
 		return
 	if _is_other_subscription(sub, stripe_sub_id):
 		if stripe_status in _PLAN_GRANTING_STATUSES:

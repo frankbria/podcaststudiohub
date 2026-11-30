@@ -385,6 +385,44 @@ jobs:
       - name: Validate nginx config (spec + real nginx -t via Docker)
         run: python -m pytest deployment/tests/ -v
 
+  # Every other job pins Python 3.12, and every other engine test patches pydub,
+  # so pydub's import of the stdlib `audioop` that 3.13 removed went unseen
+  # (#741). This job joins real MP3s through concat_to_mp3 on 3.13 with real
+  # ffmpeg; REQUIRE_FFMPEG=1 makes a missing ffmpeg a failure, not a skip.
+  test-audio-newer-python:
+    name: Audio join on Python 3.13
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        working-directory: apps/api
+        run: uv sync
+
+      # --no-cov: one file cannot meet the suite-wide --cov-fail-under.
+      # src.config needs these three set to import; nothing connects to them.
+      - name: Run the real audio join test
+        working-directory: apps/api
+        env:
+          REQUIRE_FFMPEG: '1'
+          DATABASE_URL: postgresql+asyncpg://unused:unused@localhost:5432/unused
+          ENCRYPTION_KEY: test-encryption-key-for-ci-00000
+          JWT_SECRET_KEY: test-jwt-secret-for-ci
+        run: uv run pytest tests/unit/test_audio_concat_real.py --no-cov
+
   aggregate-coverage:
     name: Aggregate Coverage Reports
     runs-on: ubuntu-latest
@@ -430,7 +468,7 @@ jobs:
   quality-gate:
     name: Quality Gate
     runs-on: ubuntu-latest
-    needs: [lint, test-backend, test-frontend, test-deployment, security-audit]
+    needs: [lint, test-backend, test-frontend, test-deployment, security-audit, test-audio-newer-python]
     if: always()
 
     steps:
@@ -461,6 +499,13 @@ jobs:
           fi
 
           # E2E is owned by playwright-tests.yml (PR-built stack, failing-capable) — see #341.
+
+          if [ "${{ needs.test-audio-newer-python.result }}" != "success" ]; then
+            echo "❌ Audio join on Python 3.13 failed" >> $GITHUB_STEP_SUMMARY
+            exit 1
+          else
+            echo "✅ Audio join on Python 3.13 passed" >> $GITHUB_STEP_SUMMARY
+          fi
 
           if [ "${{ needs.security-audit.result }}" != "success" ]; then
             echo "❌ Dependency vulnerability audit failed (pip-audit / npm audit)" >> $GITHUB_STEP_SUMMARY

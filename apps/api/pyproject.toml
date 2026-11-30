@@ -32,6 +32,10 @@ dependencies = [
     "google-cloud-texttospeech>=2.37.0",
     "edge-tts>=7.3.1",  # older releases are rejected by Microsoft's Sec-MS-GEC handshake: 6.x always, 7.2.8 since Oct 2026 (#616)
     "pydub>=0.25.1",
+    # pydub 0.25.1 imports the stdlib `audioop`, which Python 3.13 removed (PEP 594).
+    # audioop-lts is its backport and installs as `audioop`, so pydub keeps working
+    # unchanged; below 3.13 the stdlib module is still there (#741).
+    "audioop-lts>=0.2.1 ; python_full_version >= '3.13'",
     # Formerly transitive through podcastfy (#543); src imports them directly.
     "beautifulsoup4>=4.15.0",
     "requests>=2.34.2",

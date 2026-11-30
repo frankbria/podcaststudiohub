@@ -367,6 +367,11 @@ async def record_hold_before_delete(db: AsyncSession, episode: Episode) -> int:
 	minutes = episode.reserved_minutes
 	if not minutes or episode.generation_status in RELEASED_GENERATION_STATUSES:
 		return 0
+	if episode.generation_status == "queued":
+		# No worker has started it: the worker marks the episode generating
+		# before loading its inputs, and a deleted episode's inputs can't load,
+		# so no audio will be made.
+		return 0
 	period = _current_period_dates()
 	if (
 		episode.generation_status in FINISHED_GENERATION_STATUSES

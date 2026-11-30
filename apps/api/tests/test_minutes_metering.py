@@ -308,11 +308,32 @@ async def test_deleting_an_episode_mid_run_records_its_hold(client, test_db):
 	episode_id = await _episode(client, headers, await _project(client, headers))
 	resp, _ = await _generate(client, headers, episode_id)
 	assert resp.status_code == 202, resp.text
+	await test_db.execute(
+		update(Episode)
+		.where(Episode.id == uuid.UUID(episode_id))
+		.values(generation_status="generating")
+		.execution_options(synchronize_session=False)
+	)
+	await test_db.flush()
 
 	resp = await client.delete(f"/episodes/{episode_id}", headers=headers)
 
 	assert resp.status_code == 204, resp.text
 	assert await _minutes_used_now(test_db, user_id) == 14
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_episode_still_queued_records_nothing(client, test_db):
+	"""No worker has started it, and a deleted episode's inputs can't load."""
+	headers, user_id, _ = await register(client)
+	episode_id = await _episode(client, headers, await _project(client, headers))
+	resp, _ = await _generate(client, headers, episode_id)
+	assert resp.status_code == 202, resp.text
+
+	resp = await client.delete(f"/episodes/{episode_id}", headers=headers)
+
+	assert resp.status_code == 204, resp.text
+	assert await _minutes_used_now(test_db, user_id) == 0
 
 
 @pytest.mark.asyncio

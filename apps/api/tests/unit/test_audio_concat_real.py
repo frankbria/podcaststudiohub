@@ -5,8 +5,9 @@ Python 3.13 break went unseen: pydub 0.25.1 imports the stdlib `audioop` that
 3.13 removed (PEP 594), and a patched pydub never imports it. These tests decode
 and join real MP3s, so they fail on any interpreter where pydub cannot load.
 
-They need ffmpeg. Without it they skip, unless REQUIRE_FFMPEG=1, which the
-"Audio join on newer Python" CI job sets so that a missing ffmpeg there is a
+The join needs ffmpeg and ffprobe (pydub probes each input with ffprobe
+before decoding it). Without both it skips, unless REQUIRE_FFMPEG=1, which the
+"Audio join on Python 3.13" CI job sets so that a missing binary there is a
 failure rather than a silent pass.
 """
 
@@ -19,12 +20,14 @@ import pytest
 
 from src.engine.tts.audio import concat_to_mp3
 
-_HAVE_FFMPEG = shutil.which("ffmpeg") is not None
+_MISSING = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
 
-if not _HAVE_FFMPEG and os.environ.get("REQUIRE_FFMPEG") == "1":
-    raise RuntimeError("REQUIRE_FFMPEG=1 but ffmpeg is not on PATH")
+if _MISSING and os.environ.get("REQUIRE_FFMPEG") == "1":
+    raise RuntimeError(f"REQUIRE_FFMPEG=1 but {', '.join(_MISSING)} not on PATH")
 
-pytestmark = pytest.mark.skipif(not _HAVE_FFMPEG, reason="needs ffmpeg on PATH")
+_needs_ffmpeg = pytest.mark.skipif(
+    bool(_MISSING), reason=f"needs {', '.join(_MISSING)} on PATH"
+)
 
 
 def _tone_mp3(tmp_path, name: str, seconds: float, freq: int) -> bytes:
@@ -42,6 +45,7 @@ def _tone_mp3(tmp_path, name: str, seconds: float, freq: int) -> bytes:
     return path.read_bytes()
 
 
+@_needs_ffmpeg
 def test_turns_join_into_one_mp3_of_their_combined_length(tmp_path):
     from pydub import AudioSegment
 

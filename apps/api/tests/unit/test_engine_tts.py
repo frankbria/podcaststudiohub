@@ -215,8 +215,16 @@ def test_openai_uses_the_configured_voice_per_speaker(workdir):
     with patch("src.engine.tts.openai.openai.OpenAI", return_value=client):
         synthesise("openai", SCRIPT, OPENAI_CONFIG, workdir)
 
-    voices = [c.kwargs["voice"] for c in client.audio.speech.create.call_args_list]
-    assert voices == ["alloy", "echo", "alloy", "echo"]
+    # Turns render on a thread pool, so the calls can land in any order; match
+    # each call to its turn by text rather than by position.
+    voice_by_text = {
+        c.kwargs["input"]: c.kwargs["voice"]
+        for c in client.audio.speech.create.call_args_list
+    }
+    assert voice_by_text == {
+        turn.text: {"host": "alloy", "guest": "echo"}[turn.speaker]
+        for turn in SCRIPT.turns
+    }
 
 
 def test_openai_missing_key_raises_before_any_call(workdir):
@@ -490,8 +498,16 @@ def test_gemini_single_speaker_synthesises_per_turn(workdir):
         synthesise("gemini", SCRIPT, GEMINI_CONFIG, workdir)
 
     assert client.synthesize_speech.call_count == len(SCRIPT.turns)
-    names = [c.kwargs["voice"].name for c in client.synthesize_speech.call_args_list]
-    assert names == ["Kore", "Charon", "Kore", "Charon"]
+    # Turns render on a thread pool, so the calls can land in any order; match
+    # each call to its turn by text rather than by position.
+    voice_by_text = {
+        c.kwargs["input"].text: c.kwargs["voice"].name
+        for c in client.synthesize_speech.call_args_list
+    }
+    assert voice_by_text == {
+        turn.text: {"host": "Kore", "guest": "Charon"}[turn.speaker]
+        for turn in SCRIPT.turns
+    }
 
 
 def test_google_api_error_becomes_a_provider_error(workdir):

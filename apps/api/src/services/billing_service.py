@@ -259,6 +259,14 @@ async def create_checkout_session(
 		return {"checkout_url": mock_url}
 
 	# Real Stripe mode
+	if not getattr(_settings(), "STRIPE_WEBHOOK_SECRET", None):
+		# Without it every subscription webhook is refused, so a customer
+		# would be charged and never given the plan.
+		logger.error("Checkout refused: STRIPE_WEBHOOK_SECRET is not configured")
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail="Billing is not configured; upgrades are currently unavailable.",
+		)
 	price_id = _require_price_id(tier)
 	if _has_live_stripe_subscription(sub):
 		# A second checkout would start a second, separately billed subscription.

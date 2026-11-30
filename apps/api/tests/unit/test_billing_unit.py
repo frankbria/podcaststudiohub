@@ -435,6 +435,7 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 	monkeypatch.setattr(bs, "_get_stripe_key", lambda: "fake-stripe-key")
 	monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_creator_test", raising=False)
 	monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", "price_pro_test", raising=False)
+	monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", "whsec_test", raising=False)
 	return bs
 
 
@@ -1220,6 +1221,28 @@ class TestRoundElevenGuards:
 			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
 
 		assert exc.value.status_code == 502
+
+
+class TestRoundTwelveGuards:
+	"""Third-party review, round 12 (PR #746)."""
+
+	@pytest.mark.asyncio
+	async def test_checkout_needs_the_webhook_secret(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Without it no subscription webhook lands, so payment would grant nothing."""
+		from src.config import settings
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", None, raising=False)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, user_id, tenant_id, "pro")
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Customer.create.assert_not_called()
 
 
 class TestCancelCallsStripe:

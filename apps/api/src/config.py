@@ -85,9 +85,9 @@ class Settings(BaseSettings):
     STRIPE_WEBHOOK_SECRET: Optional[str] = None
     # Recurring Stripe Price ids, one per self-serve plan (src/utils/pricing.py).
     # Checkout charges these, and webhooks map them back to a tier, so the
-    # amount lives in Stripe alone. Live Pro is price_1UhY42IT5ze7p2kgqkqOdYeT
-    # ($49/month). Sandbox Pro is price_1UYXE8IQJlgBsDUatCkHjAMl and sandbox
-    # Creator is price_1UhfgKIQJlgBsDUa78yAeFVB ($25/month).
+    # amount lives in Stripe alone. Live: Creator price_1Uhg38IT5ze7p2kgJ6USCT1F
+    # ($25/month), Pro price_1UhY42IT5ze7p2kgqkqOdYeT ($49/month). Sandbox:
+    # Creator price_1UhfgKIQJlgBsDUa78yAeFVB, Pro price_1UYXE8IQJlgBsDUatCkHjAMl.
     STRIPE_PRICE_CREATOR_MONTHLY: Optional[str] = None
     STRIPE_PRICE_PRO_MONTHLY: Optional[str] = None
 

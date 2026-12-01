@@ -37,23 +37,6 @@ ELEVENLABS_CONFIG = {
 	},
 }
 
-GEMINI_CONFIG = {
-	"name": "Gemini Setup",
-	"provider": "gemini",
-	"config": {
-		"model": "en-US-Studio-MultiSpeaker",
-		"language_code": "en-US",
-	},
-}
-
-GEMINI_MULTI_CONFIG = {
-	"name": "Gemini Multi Setup",
-	"provider": "gemini_multi",
-	"config": {
-		"model": "en-US-Studio-MultiSpeaker",
-		"language_code": "en-US",
-	},
-}
 
 EDGE_CONFIG = {
 	"name": "Edge TTS Setup",
@@ -124,24 +107,6 @@ async def test_create_tts_config_elevenlabs(client, auth_headers):
 
 
 @pytest.mark.asyncio
-async def test_create_tts_config_gemini(client, auth_headers):
-	"""Test successful Gemini TTS configuration creation."""
-	response = await _create_config(client, auth_headers, GEMINI_CONFIG)
-	assert response.status_code == 201
-	data = response.json()
-	assert data["provider"] == "gemini"
-	assert data["config"]["language_code"] == "en-US"
-
-
-@pytest.mark.asyncio
-async def test_create_tts_config_gemini_multi(client, auth_headers):
-	"""Test successful Gemini Multi TTS configuration creation."""
-	response = await _create_config(client, auth_headers, GEMINI_MULTI_CONFIG)
-	assert response.status_code == 201
-	assert response.json()["provider"] == "gemini_multi"
-
-
-@pytest.mark.asyncio
 async def test_create_tts_config_edge(client, auth_headers):
 	"""Test successful Edge TTS configuration creation."""
 	response = await _create_config(client, auth_headers, EDGE_CONFIG)
@@ -181,7 +146,7 @@ async def test_list_tts_configs_empty(client, auth_headers):
 async def test_list_tts_configs(client, auth_headers):
 	"""Test listing configurations with pagination metadata."""
 	await _create_config(client, auth_headers, OPENAI_CONFIG)
-	await _create_config(client, auth_headers, GEMINI_CONFIG)
+	await _create_config(client, auth_headers, EDGE_CONFIG)
 
 	response = await client.get("/tts-configs", headers=auth_headers)
 	assert response.status_code == 200
@@ -320,7 +285,7 @@ async def test_delete_nonexistent_tts_config(client, auth_headers):
 async def test_delete_removes_from_list(client, auth_headers):
 	"""Test that deleted configuration no longer appears in list."""
 	await _create_config(client, auth_headers, OPENAI_CONFIG)
-	await _create_config(client, auth_headers, GEMINI_CONFIG)
+	await _create_config(client, auth_headers, EDGE_CONFIG)
 
 	list_resp = await client.get("/tts-configs", headers=auth_headers)
 	assert list_resp.json()["total"] == 2
@@ -355,7 +320,7 @@ async def test_set_default_tts_config(client, auth_headers):
 async def test_set_default_clears_previous_default(client, auth_headers):
 	"""Test that setting a new default clears the previous one."""
 	r1 = await _create_config(client, auth_headers, OPENAI_CONFIG)
-	r2 = await _create_config(client, auth_headers, GEMINI_CONFIG)
+	r2 = await _create_config(client, auth_headers, EDGE_CONFIG)
 	c1_id = r1.json()["id"]
 	c2_id = r2.json()["id"]
 
@@ -392,7 +357,7 @@ async def test_create_with_is_default_true_clears_others(client, auth_headers):
 	await client.post(f"/tts-configs/{c1_id}/set-default", headers=auth_headers)
 
 	# Create second config with is_default=True
-	payload = {**GEMINI_CONFIG, "is_default": True}
+	payload = {**EDGE_CONFIG, "is_default": True}
 	r2 = await _create_config(client, auth_headers, payload)
 	assert r2.status_code == 201
 	assert r2.json()["is_default"]
@@ -630,20 +595,6 @@ async def test_validation_elevenlabs_stability_out_of_range(client, auth_headers
 	payload = {
 		**ELEVENLABS_CONFIG,
 		"config": {**ELEVENLABS_CONFIG["config"], "stability": 1.5},
-	}
-	response = await client.post("/tts-configs", headers=auth_headers, json=payload)
-	assert response.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_validation_gemini_missing_required_field(client, auth_headers):
-	"""Test that Gemini config missing required field is rejected."""
-	payload = {
-		**GEMINI_CONFIG,
-		"config": {
-			"model": "en-US-Studio-MultiSpeaker",
-			# missing language_code
-		},
 	}
 	response = await client.post("/tts-configs", headers=auth_headers, json=payload)
 	assert response.status_code == 422

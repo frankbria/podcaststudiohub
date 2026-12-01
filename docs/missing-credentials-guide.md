@@ -209,27 +209,6 @@ These have sensible defaults but should be explicitly configured for clarity.
 
 ## 🔧 Optional/Future Credentials
 
-### Google Cloud TTS (Alternative to ElevenLabs)
-
-**Status:** ⚠️ Optional (ElevenLabs already configured)
-**Variable:** `GOOGLE_CLOUD_CREDENTIALS`
-
-If you want to use Google Cloud Text-to-Speech as an alternative:
-
-1. Create Google Cloud project: https://console.cloud.google.com/
-2. Enable Text-to-Speech API
-3. Create service account and download JSON key
-4. Set it in `apps/api/.env`, either as a path to the key file or as the JSON itself
-   on one line (handy when the value comes from a secrets store):
-   ```bash
-   GOOGLE_CLOUD_CREDENTIALS=/path/to/google-credentials.json
-   # or
-   GOOGLE_CLOUD_CREDENTIALS={"type": "service_account", ...}
-   ```
-   Leave it unset to use Application Default Credentials on the host. Setting
-   `GOOGLE_APPLICATION_CREDENTIALS` in `.env` does **not** work: the app reads `.env`
-   into its settings without exporting it, so Google's ADC lookup never sees it.
-
 ### Platform Distribution Keys (Spotify, Apple Podcasts)
 
 **Status:** ⚠️ Optional (Future scope - User Story 7)
@@ -281,7 +260,6 @@ git status --ignored | grep .env
 - [ ] Test all services after adding credentials
 
 ### Later (Minor Priority)
-- [ ] Set up Google Cloud TTS (if needed as ElevenLabs alternative)
 - [ ] Configure production secrets management
 - [ ] Implement environment-specific configs
 
@@ -310,7 +288,6 @@ SUMMARY: 7/7 services working
 - **AWS S3:** https://docs.aws.amazon.com/s3/
 - **NextAuth.js:** https://next-auth.js.org/
 - **Transistor.fm API:** https://developers.transistor.fm
-- **Google Cloud TTS:** https://cloud.google.com/text-to-speech
 - **Spotify for Developers:** https://developer.spotify.com/
 - **Apple Podcasts Connect:** https://podcastsconnect.apple.com/
 

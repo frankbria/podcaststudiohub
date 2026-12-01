@@ -118,7 +118,7 @@ ELEVENLABS_TTS_CONFIG = {
     "voice_1_id": "21m00Tcm4TlvDq8ikWAM",
     "voice_2_id": "AZnzlk1XvdvUeBnXmlld",
 }
-GEMINI_TTS_CONFIG = {"model": "en-US-Studio-MultiSpeaker", "language_code": "en-US"}
+EDGE_TTS_CONFIG = {"voice_1": "en-US-AriaNeural", "voice_2": "en-US-GuyNeural"}
 
 
 async def _create_text_source(client: AsyncClient, episode_id: str, headers: Headers) -> None:
@@ -193,7 +193,7 @@ async def test_generate_does_not_send_the_tts_config(client, episode_project_and
     episode_id, _project_id, headers = episode_project_and_auth
     await _create_text_source(client, episode_id, headers)
 
-    tts_id = await _create_tts_config(client, headers, "gemini_multi", GEMINI_TTS_CONFIG)
+    tts_id = await _create_tts_config(client, headers, "edge", EDGE_TTS_CONFIG)
     upd = await client.put(
         f"/episodes/{episode_id}", headers=headers, json={"tts_config_id": tts_id}
     )

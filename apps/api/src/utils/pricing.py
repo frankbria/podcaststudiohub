@@ -2,8 +2,8 @@
 
 Plans are metered in **audio minutes** (pricing review, 2026-11-30): what an
 episode costs us scales with its length and its voice, not with the number of
-episodes. A standard-voice minute costs about $0.022 all-in (script + Gemini or
-OpenAI speech); an ElevenLabs minute costs about $0.087, roughly four times as
+episodes. A standard-voice minute costs about $0.022 all-in (script + OpenAI
+speech); an ElevenLabs minute costs about $0.087, roughly four times as
 much, so a premium-voice minute draws ``PREMIUM_MINUTE_MULTIPLIER`` minutes of
 allowance.
 
@@ -15,7 +15,7 @@ import math
 from typing import Any, Dict, Optional, Union
 
 # Every voice backend the engine has, split by what a minute of it costs us.
-STANDARD_TTS_PROVIDERS = ["openai", "gemini", "gemini_multi", "edge"]
+STANDARD_TTS_PROVIDERS = ["openai", "edge"]
 PREMIUM_TTS_PROVIDERS = ["elevenlabs"]
 ALL_TTS_PROVIDERS = STANDARD_TTS_PROVIDERS + PREMIUM_TTS_PROVIDERS
 

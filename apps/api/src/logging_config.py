@@ -157,8 +157,8 @@ def init_sentry() -> bool:
         # No send_default_pii (deprecated in 2.73) and no data_collection: unset
         # resolves to the no-PII profile and keeps the default EventScrubber,
         # which an explicit data_collection would disable.
-        # Frame locals hold provider secrets (a service-account private key on
-        # a bad GOOGLE_CLOUD_CREDENTIALS, #578) and tenant scripts; the default
+        # Frame locals hold provider secrets (API keys, and once a
+        # service-account private key, #578) and tenant scripts; the default
         # scrubber matches top-level names only, so it misses both.
         include_local_variables=False,
         before_send=_scrub,

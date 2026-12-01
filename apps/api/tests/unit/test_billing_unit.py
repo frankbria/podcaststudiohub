@@ -1993,6 +1993,90 @@ class TestPr748RoundTwentyFiveGuards:
 		]
 
 
+class TestPr748RoundTwentyEightGuards:
+	"""Third-party review, round 28 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_void_whose_answer_was_lost_still_stops_renewal(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r28a", "sub_r28a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_latest", "status": "open"}]}
+		lost = bs._stripe_module.error.StripeError("timeout")
+		bs._stripe_module.Invoice.void_invoice.side_effect = lost
+		bs._stripe_module.Invoice.retrieve.side_effect = lost
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_r28a", cancel_at_period_end=True)
+
+	@pytest.mark.asyncio
+	async def test_a_leftover_paid_before_its_void_is_reported_as_a_payment(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r28b", "sub_r28b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		both_open = {"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]}
+		bs._stripe_module.Invoice.list.side_effect = [
+			both_open,
+			both_open,
+			{"data": [{"id": "in_latest", "status": "void"}, {"id": "in_older", "status": "open"}]},
+		]
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_older", "status": "open"}
+
+		def _void(invoice_id):
+			if invoice_id == "in_older":
+				raise bs._stripe_module.error.StripeError("invoice is paid")
+
+		bs._stripe_module.Invoice.void_invoice.side_effect = _void
+		bs._stripe_module.Invoice.retrieve.side_effect = lambda invoice_id: {
+			"id": invoice_id, "status": "paid" if invoice_id == "in_older" else "void",
+		}
+
+		with caplog.at_level("ERROR"):
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Subscription.cancel.assert_called_once()
+		assert any(
+			"in_older" in r.getMessage() and "was paid" in r.getMessage() for r in caplog.records
+		)
+
+	@pytest.mark.asyncio
+	async def test_an_older_uncollectible_invoice_is_voided_after_the_cancel(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r28c", "sub_r28c")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		before = {"data": [{"id": "in_latest", "status": "open"}, {"id": "in_unc", "status": "uncollectible"}]}
+		bs._stripe_module.Invoice.list.side_effect = [
+			before,
+			before,
+			{"data": [{"id": "in_latest", "status": "void"}, {"id": "in_unc", "status": "uncollectible"}]},
+		]
+
+		await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Subscription.cancel.assert_called_once()
+		voided = [c.args[0] for c in bs._stripe_module.Invoice.void_invoice.call_args_list]
+		assert voided == ["in_latest", "in_unc"]
+
+
 class TestPr748RoundTwentySevenGuards:
 	"""Third-party review, round 27 (PR #748)."""
 

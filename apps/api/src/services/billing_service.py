@@ -889,6 +889,36 @@ def _release_held_draft(invoice_id: str, user_id: UUID) -> None:
 		)
 
 
+# Finalized invoice statuses a customer can still pay on the hosted invoice page.
+_PAYABLE_BY_HAND = ("open", "uncollectible")
+
+
+def _report_unvoided_leftover(
+	invoice_id: str, subscription_id: str, user_id: UUID, exc: Exception
+) -> None:
+	"""Log a leftover invoice that couldn't be voided, saying whether it was paid.
+
+	A void refused because the customer paid in the meantime is a payment for
+	an ended subscription, not an invoice still waiting to be voided.
+	"""
+	try:
+		current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]
+	except _stripe_error_class():
+		current = {}
+	if current.get("status") == "paid":
+		logger.error(
+			"Invoice %s of subscription %s for user %s was paid while the unpaid subscription "
+			"was being ended; refund it or restore the plan in Stripe",
+			invoice_id, subscription_id, user_id,
+		)
+		return
+	logger.error(
+		"Voiding leftover invoice %s for user %s failed; it can still be paid by hand, "
+		"so void it in Stripe: %s",
+		invoice_id, user_id, exc,
+	)
+
+
 def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Set[str]) -> None:
 	"""After the cancel, void older invoices the ended subscription still lists as open.
 
@@ -926,7 +956,9 @@ def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Se
 			invoice_id, subscription_id, user_id,
 		)
 	for invoice in invoices:
-		if invoice.get("status") != "open" or not invoice.get("id"):
+		# Uncollectible invoices too: Stripe stops chasing them, but they can
+		# still be paid by hand on their invoice page.
+		if invoice.get("status") not in _PAYABLE_BY_HAND or not invoice.get("id"):
 			continue
 		for attempt in range(2):
 			try:
@@ -934,13 +966,7 @@ def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Se
 				break
 			except _stripe_error_class() as exc:
 				if attempt:
-					# Stripe no longer collects it, but it can still be paid
-					# by hand on its invoice page.
-					logger.error(
-						"Voiding leftover invoice %s for user %s failed; it is still open and "
-						"payable by hand, so void it in Stripe: %s",
-						invoice["id"], user_id, exc,
-					)
+					_report_unvoided_leftover(invoice["id"], subscription_id, user_id, exc)
 
 
 def _cancel_now(subscription_id: str, retry: bool) -> None:
@@ -1087,6 +1113,10 @@ async def cancel_subscription(
 				latest = stripe_sub.get("latest_invoice")
 				latest_already_held = isinstance(latest, dict) and latest.get("auto_advance") is False
 				latest_void = latest_status == "void"
+				# Set while the latest invoice's void (or hold, which voids a
+				# draft finalized meanwhile) is in flight: a failure whose
+				# outcome can't be read back may have voided it.
+				latest_maybe_void = False
 				# Older open invoices stop collecting, reversibly, before the
 				# cancel: a payment that beats this is caught (the update
 				# shows it paid and the cancel stops with 409), and if the
@@ -1152,6 +1182,7 @@ async def cancel_subscription(
 						record = not latest_already_held
 						if record:
 							paused_ids.append(latest_id)
+						latest_maybe_void = True
 						try:
 							held = (
 								_hold_draft_invoice(latest_id)
@@ -1162,6 +1193,7 @@ async def cancel_subscription(
 							if record and refused.status_code == status.HTTP_409_CONFLICT:
 								paused_ids.remove(latest_id)
 							raise
+						latest_maybe_void = False
 						if held is False:
 							latest_void = True
 							if record:
@@ -1171,12 +1203,17 @@ async def cancel_subscription(
 					# was. Otherwise the cancel can be retried.
 					_after_failed_unpaid_cancel(
 						sub.stripe_subscription_id, user_id, paused_ids,
-						stop_renewal=refused.status_code != status.HTTP_409_CONFLICT and latest_void,
+						stop_renewal=refused.status_code != status.HTTP_409_CONFLICT
+						and (latest_void or latest_maybe_void),
 					)
 					raise
 				except _stripe_error_class():
+					# A void whose answer was lost may have happened; renewal
+					# is stopped then too, since a voided invoice can't be
+					# undone and the customer asked for the plan to end.
 					_after_failed_unpaid_cancel(
-						sub.stripe_subscription_id, user_id, paused_ids, stop_renewal=latest_void,
+						sub.stripe_subscription_id, user_id, paused_ids,
+						stop_renewal=latest_void or latest_maybe_void,
 					)
 					raise
 			if at_period_end:

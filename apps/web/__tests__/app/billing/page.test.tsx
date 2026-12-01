@@ -220,7 +220,10 @@ describe('BillingPage', () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/proxy/billing/subscription',
-        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'keep', tier: 'pro' }) })
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ action: 'keep', tier: 'pro', subscription_id: 'sub_1' }),
+        })
       )
     )
     await waitFor(() => expect(screen.getByRole('button', { name: 'Current plan' })).toBeInTheDocument())

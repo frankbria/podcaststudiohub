@@ -469,12 +469,18 @@ async def change_subscription_tier(
 	tenant_id: UUID,
 	new_tier: str,
 	keep_only: bool = False,
+	expected_subscription_id: Optional[str] = None,
+	check_subscription: bool = False,
 ) -> BillingSubscription:
 	"""Upgrade or downgrade a plan on the user's request.
 
 	``keep_only`` is the plan page's "Keep <plan>": it only undoes a scheduled
 	switch to Free and refuses when ``new_tier`` is no longer the plan billed,
 	so a page left open while the plan changed elsewhere can't start a charge.
+	With ``check_subscription``, the request is also refused when the
+	account's Stripe subscription is no longer ``expected_subscription_id``
+	(the one the page showed), so a stale "Keep" can't undo a replacement
+	subscription's scheduled end.
 
 	With Stripe on, a paid plan is only ever granted by Stripe: a user with no
 	subscription goes through checkout, an existing subscription has its Price
@@ -493,9 +499,11 @@ async def change_subscription_tier(
 				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
 				detail="Billing is not configured; plan changes are currently unavailable.",
 			)
-		if keep_only:
+		if keep_only or check_subscription:
 			current = await get_or_create_subscription(db, user_id, tenant_id)
-			if getattr(current.tier, "value", current.tier) != new_tier:
+			if keep_only and getattr(current.tier, "value", current.tier) != new_tier:
+				raise _plan_changed_elsewhere()
+			if check_subscription and expected_subscription_id != current.stripe_subscription_id:
 				raise _plan_changed_elsewhere()
 		return await update_subscription_tier(db, user_id, tenant_id, new_tier)
 
@@ -516,6 +524,8 @@ async def change_subscription_tier(
 			.execution_options(populate_existing=True)
 		)
 	).scalar_one()
+	if check_subscription and expected_subscription_id != sub.stripe_subscription_id:
+		raise _plan_changed_elsewhere()
 	if not _has_live_stripe_subscription(sub):
 		if keep_only:
 			raise _plan_changed_elsewhere()
@@ -702,7 +712,7 @@ def _void_or_refuse_if_paid(invoice_id: str) -> None:
 			raise
 
 
-def _hold_draft_invoice(invoice_id: str) -> None:
+def _hold_draft_invoice(invoice_id: str) -> bool:
 	"""Keep a draft invoice from finalizing and being charged.
 
 	Stripe voids only finalized invoices, and a subscription's draft can't be
@@ -710,7 +720,8 @@ def _hold_draft_invoice(invoice_id: str) -> None:
 	finalized and collected while the subscription is cancelled. The draft may
 	have been finalized meanwhile: Stripe still takes the update then, so the
 	status it returns decides. A paid invoice refuses with 409, and an open one
-	is voided like any other.
+	is voided like any other. Returns True when the invoice is left held as a
+	draft, which a failed cancel then releases with ``_release_held_draft``.
 	"""
 	held = _as_dict(
 		_stripe_module.Invoice.modify(invoice_id, auto_advance=False)  # type: ignore[union-attr]
@@ -721,9 +732,11 @@ def _hold_draft_invoice(invoice_id: str) -> None:
 			status_code=status.HTTP_409_CONFLICT,
 			detail=_PAID_SINCE_LOADED,
 		)
+	if held_status == "draft":
+		return True
 	if held_status == "open":
 		_void_or_refuse_if_paid(invoice_id)
-	elif held_status not in ("draft", "void"):
+	elif held_status != "void":
 		# Unknown or missing: read it rather than cancel on a guess.
 		current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]
 		if current.get("status") == "paid":
@@ -733,11 +746,29 @@ def _hold_draft_invoice(invoice_id: str) -> None:
 			)
 		if current.get("status") == "open":
 			_void_or_refuse_if_paid(invoice_id)
-		elif current.get("status") not in ("draft", "void"):
+		elif current.get("status") == "draft":
+			return True
+		elif current.get("status") != "void":
 			raise HTTPException(
 				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
 				detail=_BILLING_UNREACHABLE,
 			)
+	return False
+
+
+def _release_held_draft(invoice_id: str, user_id: UUID) -> None:
+	"""Best effort: let a draft held for a cancel that then failed finalize again.
+
+	The subscription stays live, so its invoice should be collected as usual.
+	"""
+	try:
+		_stripe_module.Invoice.modify(invoice_id, auto_advance=True)  # type: ignore[union-attr]
+	except _stripe_error_class() as exc:
+		logger.error(
+			"Cancel of unpaid subscription for user %s failed and its held draft invoice %s "
+			"could not be released; turn its automatic collection back on in Stripe: %s",
+			user_id, invoice_id, exc,
+		)
 
 
 def _void_leftover_invoices(subscription_id: str, user_id: UUID) -> None:
@@ -869,6 +900,7 @@ async def cancel_subscription(
 
 	if live:
 		_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
+		held_draft_id: Optional[str] = None
 		try:
 			if only_if_unpaid:
 				stripe_sub = _as_dict(
@@ -896,7 +928,8 @@ async def cancel_subscription(
 				# void on a subscription that stays in place.
 				latest_id, latest_status = _latest_invoice_of(stripe_sub)
 				if latest_id and latest_status == "draft":
-					_hold_draft_invoice(latest_id)
+					if _hold_draft_invoice(latest_id):
+						held_draft_id = latest_id
 				elif latest_id and latest_status not in ("void", "paid"):
 					_void_or_refuse_if_paid(latest_id)
 			if at_period_end:
@@ -907,7 +940,11 @@ async def cancel_subscription(
 				try:
 					_cancel_now(sub.stripe_subscription_id, retry=only_if_unpaid)
 				except _stripe_error_class():
-					if only_if_unpaid:
+					if held_draft_id:
+						# Nothing was voided: release the held draft so the
+						# live subscription is billed as it was before the click.
+						_release_held_draft(held_draft_id, user_id)
+					elif only_if_unpaid:
 						# The latest invoice is already void and can't be
 						# restored, so at least stop the subscription from
 						# renewing into a new charge; a retry of this button
@@ -1197,20 +1234,22 @@ async def _handle_subscription_updated(
 	elif stripe_status in _PLAN_GRANTING_STATUSES:
 		if (
 			tier is not None
-			and _tier_rank(tier) > _tier_rank(sub.tier)
 			and _latest_invoice_voided(subscription_obj)
 			and not _period_paid(subscription_obj)
 		):
 			# Voiding a past-due subscription's invoice can turn it active in
 			# Stripe without any payment (ending an unpaid subscription voids
-			# before it cancels, and the cancel can fail). Nothing was paid,
-			# so the higher plan is not granted.
+			# before it cancels, and the cancel can fail). Nothing paid for this
+			# period, so no paid plan is in force, whatever the plan held here.
 			logger.warning(
-				"Stripe subscription %s is %s on a voided invoice; not granting the %s plan",
+				"Stripe subscription %s is %s on a voided invoice with the period unpaid; "
+				"not granting the %s plan",
 				stripe_sub_id,
 				stripe_status,
 				tier,
 			)
+			sub.tier = SubscriptionTier.FREE
+			sub.price_monthly = None
 		elif tier is not None:
 			sub.tier = tier
 			amount = price.get("unit_amount")

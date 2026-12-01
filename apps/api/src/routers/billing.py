@@ -131,6 +131,8 @@ async def update_subscription(
 			current_user.tenant_id,
 			update_req.tier,
 			keep_only=update_req.action == "keep",
+			expected_subscription_id=update_req.subscription_id,
+			check_subscription="subscription_id" in update_req.model_fields_set,
 		)
 	else:
 		raise HTTPException(

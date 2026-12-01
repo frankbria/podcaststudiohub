@@ -5,7 +5,7 @@ These tests do not require a database connection.
 
 import types
 from typing import Any, Callable
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 from uuid import uuid4
 
 import pytest
@@ -1374,6 +1374,82 @@ class TestPr748RoundFifteenGuards:
 		bs._stripe_module.Subscription.modify.assert_not_called()
 		await test_db.refresh(sub)
 		assert sub.auto_renew is True
+
+
+class TestPr748RoundSixteenGuards:
+	"""Third-party review, round 16 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_the_webhook_drops_a_held_plan_whose_period_was_voided_unpaid(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# Pro went past due, its renewal invoice was voided and the cancel failed:
+		# Stripe says active on Pro, and nothing paid for this period.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, _, _ = await _paid_user(test_db, client, bs, "cus_r16a", "sub_r16", tier="pro")
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "void"}
+
+		await bs._handle_subscription_updated(
+			test_db,
+			{
+				"id": "sub_r16",
+				"customer": "cus_r16a",
+				"status": "active",
+				"latest_invoice": "in_renewal",
+				"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test", "unit_amount": 4900}, "current_period_start": 1764547200}]},
+			},
+		)
+
+		sub = await bs.get_subscription(test_db, user_id)
+		assert sub.tier == "free"
+
+	@pytest.mark.asyncio
+	async def test_keep_from_a_page_that_showed_another_subscription_is_refused(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_r16b", "sub_replacement", "pro")
+		sub.auto_renew = False
+		await test_db.commit()
+		# The replacement is on Pro too, so only the subscription id tells them apart.
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_replacement",
+			"status": "active",
+			"latest_invoice": {"id": "in_paid", "status": "paid"},
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(
+				test_db, user_id, tenant_id, "pro", keep_only=True,
+				expected_subscription_id="sub_original", check_subscription=True,
+			)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+		await test_db.refresh(sub)
+		assert sub.auto_renew is False
+
+	@pytest.mark.asyncio
+	async def test_a_held_draft_is_released_when_the_cancel_fails(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r16c", "sub_r16c", "free")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_draft", "status": "draft"}
+		bs._stripe_module.Subscription.cancel.side_effect = bs._stripe_module.error.StripeError("down")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_draft", auto_advance=True)
+		# Nothing was voided, so the subscription is left to renew as before.
+		bs._stripe_module.Subscription.modify.assert_not_called()
 
 
 class TestRoundTenGuards:

@@ -10,6 +10,7 @@ import { showErrorToast, showSuccessToast, showWarningToast } from "@/lib/toast"
 import {
   chosenPlanId,
   formatMonthlyPrice,
+  hasLiveSubscription,
   paidPlanActive,
   planAction,
   planFeatures,
@@ -133,7 +134,13 @@ function BillingContent() {
 
   const choose = async (plan: Plan, action: PlanAction) => {
     if (action.kind === "current") return
-    if (action.kind === "cancel" && !window.confirm("Switch to Free at the end of your current billing period?")) return
+    // Without a Stripe subscription there is no billing period to wait out.
+    const switchesLater = data !== null && hasLiveSubscription(data.overview)
+    if (
+      action.kind === "cancel" &&
+      !window.confirm(switchesLater ? "Switch to Free at the end of your current billing period?" : "Switch to Free now?")
+    )
+      return
     if (
       action.kind === "end" &&
       !window.confirm("Cancel your unpaid subscription now? You'll stay on Free and won't be charged again.")
@@ -160,7 +167,7 @@ function BillingContent() {
       // An unpaid subscription on Free ends now: it grants nothing to run out.
       const payload =
         action.kind === "end"
-          ? { action: "cancel", at_period_end: false }
+          ? { action: "cancel", at_period_end: false, only_if_unpaid: true }
           : action.kind === "cancel"
           ? { action: "cancel", at_period_end: true }
           : action.kind === "keep"
@@ -180,7 +187,9 @@ function BillingContent() {
         action.kind === "end"
           ? "Your unpaid subscription is canceled."
           : action.kind === "cancel"
-          ? "Your plan will switch to Free at the end of this billing period."
+          ? (body as { tier?: string }).tier === "free"
+            ? "You're now on Free."
+            : "Your plan will switch to Free at the end of this billing period."
           : action.kind === "keep"
             ? `You'll stay on ${plan.name}.`
             : `You're now on ${plan.name}.`

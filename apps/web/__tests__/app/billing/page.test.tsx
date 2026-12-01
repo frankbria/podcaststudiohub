@@ -14,7 +14,7 @@ jest.mock('@/lib/toast', () => ({
   showWarningToast: jest.fn(),
 }))
 
-const { showWarningToast } = jest.requireMock('@/lib/toast')
+const { showWarningToast, showSuccessToast } = jest.requireMock('@/lib/toast')
 
 const catalog = {
   plans: [
@@ -44,7 +44,7 @@ function json(body: unknown, ok = true) {
 }
 
 /** Answers GET /billing/plans with the catalog and GET /billing/subscription with each overview in turn. */
-function mockApi(overviews: ReturnType<typeof overview>[]) {
+function mockApi(overviews: ReturnType<typeof overview>[], patchBody: unknown = {}) {
   let call = 0
   const fetchMock = jest.fn((url: string, init?: RequestInit) => {
     if (url.endsWith('/billing/plans')) return json(catalog)
@@ -53,7 +53,7 @@ function mockApi(overviews: ReturnType<typeof overview>[]) {
       call += 1
       return json(next)
     }
-    return json({})
+    return json(patchBody)
   })
   global.fetch = fetchMock as unknown as typeof fetch
   return fetchMock
@@ -159,8 +159,38 @@ describe('BillingPage', () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/proxy/billing/subscription',
-        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'cancel', at_period_end: false }) })
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'cancel', at_period_end: false, only_if_unpaid: true }) })
       )
+    )
+  })
+
+  it('switches a plan with no Stripe subscription to Free right away', async () => {
+    const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
+    const fetchMock = mockApi([overview('pro', null), overview('free', null)], { tier: 'free' })
+
+    render(<BillingPage />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Switch to Free' }))
+
+    expect(confirm).toHaveBeenCalledWith('Switch to Free now?')
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/proxy/billing/subscription',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'cancel', at_period_end: true }) })
+      )
+    )
+    await waitFor(() => expect(showSuccessToast).toHaveBeenCalledWith("You're now on Free."))
+  })
+
+  it('switches a paid Stripe plan to Free at the end of the period', async () => {
+    const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
+    mockApi([overview('pro', 'sub_1'), overview('pro', 'sub_1', false)], { tier: 'pro' })
+
+    render(<BillingPage />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Switch to Free' }))
+
+    expect(confirm).toHaveBeenCalledWith('Switch to Free at the end of your current billing period?')
+    await waitFor(() =>
+      expect(showSuccessToast).toHaveBeenCalledWith('Your plan will switch to Free at the end of this billing period.')
     )
   })
 

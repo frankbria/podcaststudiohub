@@ -110,7 +110,11 @@ async def update_subscription(
 	"""Upgrade, downgrade, or cancel subscription."""
 	if update_req.action == "cancel":
 		sub = await billing_service.cancel_subscription(
-			db, current_user.id, current_user.tenant_id, update_req.at_period_end
+			db,
+			current_user.id,
+			current_user.tenant_id,
+			update_req.at_period_end,
+			only_if_unpaid=update_req.only_if_unpaid,
 		)
 	elif update_req.action in ("upgrade", "downgrade"):
 		if not update_req.tier:

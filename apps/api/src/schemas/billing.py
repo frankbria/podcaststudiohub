@@ -112,6 +112,8 @@ class SubscriptionUpdateRequest(BaseModel):
 	action: str = Field(..., pattern="^(upgrade|downgrade|cancel)$")
 	tier: Optional[str] = Field(None, pattern="^(free|creator|pro|enterprise)$")
 	at_period_end: bool = True
+	# Cancel only while Stripe still shows the subscription unpaid.
+	only_if_unpaid: bool = False
 
 
 # ---------------------------------------------------------------------------

@@ -1283,6 +1283,54 @@ class TestCancelCallsStripe:
 		assert sub.status == "canceled"
 		assert sub.tier == "free"
 
+	@pytest.mark.asyncio
+	async def test_ending_an_unpaid_subscription_refuses_once_it_is_paid(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The page showed the subscription unpaid; the payment landed before the click.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c3", "sub_c3")
+		bs._stripe_module.Subscription.retrieve.return_value = {"status": "active"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_ending_an_unpaid_subscription_cancels_it(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c4", "sub_c4")
+		bs._stripe_module.Subscription.retrieve.return_value = {"status": "incomplete"}
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_c4")
+		assert sub.status == "canceled"
+		assert sub.tier == "free"
+
+
+class TestCancelWithoutStripe:
+	@pytest.mark.asyncio
+	async def test_switching_to_free_takes_effect_now(self, test_db, client, monkeypatch: pytest.MonkeyPatch) -> None:
+		# No Stripe subscription, so no period-end event would ever finish the switch.
+		import src.services.billing_service as bs_module
+
+		monkeypatch.setattr(bs_module, "_stripe_enabled", lambda: False)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		await bs_module.update_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		sub = await bs_module.cancel_subscription(test_db, user_id, tenant_id, at_period_end=True)
+
+		assert sub.tier == "free"
+		assert sub.price_monthly is None
+		assert sub.auto_renew is False
+
 
 class TestWebhookMapsPriceToPlan:
 	@staticmethod

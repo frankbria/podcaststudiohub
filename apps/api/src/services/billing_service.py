@@ -511,12 +511,28 @@ async def cancel_subscription(
 	user_id: UUID,
 	tenant_id: UUID,
 	at_period_end: bool = True,
+	only_if_unpaid: bool = False,
 ) -> BillingSubscription:
-	"""Cancel subscription, in Stripe first when there is a Stripe subscription."""
-	sub = await get_or_create_subscription(db, user_id, tenant_id)
+	"""Cancel subscription, in Stripe first when there is a Stripe subscription.
 
-	if _stripe_enabled() and _has_live_stripe_subscription(sub):
+	``only_if_unpaid`` is the billing page's "end my unpaid subscription": it
+	rechecks Stripe and refuses when the subscription has been paid since the
+	page loaded, so a payment that lands mid-click is never thrown away.
+	"""
+	sub = await get_or_create_subscription(db, user_id, tenant_id)
+	stripe_period = _stripe_enabled() and _has_live_stripe_subscription(sub)
+
+	if stripe_period:
 		_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
+		if only_if_unpaid:
+			stripe_sub = _as_dict(
+				_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
+			)
+			if stripe_sub.get("status") in _PAID_STATUSES:
+				raise HTTPException(
+					status_code=status.HTTP_409_CONFLICT,
+					detail="Your payment has gone through. Reload this page to see your plan.",
+				)
 		if at_period_end:
 			_stripe_module.Subscription.modify(  # type: ignore[union-attr]
 				sub.stripe_subscription_id, cancel_at_period_end=True
@@ -526,6 +542,12 @@ async def cancel_subscription(
 
 	if at_period_end:
 		sub.auto_renew = False
+		if not stripe_period:
+			# No Stripe subscription means no period-end event will ever arrive
+			# to finish the switch, so a plan assigned without Stripe (dev/test)
+			# moves to Free now instead of staying paid indefinitely.
+			sub.tier = SubscriptionTier.FREE
+			sub.price_monthly = None
 	else:
 		sub.status = SubscriptionStatus.CANCELED
 		sub.canceled_at = utcnow()
@@ -651,6 +673,8 @@ def _from_unix(value: Any) -> Optional[datetime]:
 # keeps it while Stripe retries the card; "incomplete" (first payment not yet
 # made) grants nothing yet.
 _PLAN_GRANTING_STATUSES = ("active", "trialing", "past_due")
+# Paid up in Stripe; past_due still grants a plan but is owed money.
+_PAID_STATUSES = ("active", "trialing")
 # "paused" drops to Free too: a paused subscription is not being paid for, and
 # resuming sends an active event whose Price restores the plan.
 _PLAN_ENDING_STATUSES = ("canceled", "incomplete_expired", "unpaid", "paused")

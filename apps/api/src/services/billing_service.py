@@ -255,21 +255,36 @@ def _stripe_error_class() -> tuple:
 _STRIPE_ENDED_STATUSES = ("canceled", "incomplete_expired")
 
 
+def _list_all_pages(list_page: Any, **filters: Any) -> list[dict[str, Any]]:
+	"""Every object a Stripe ``list`` call matches, across all pages."""
+	objects: list[dict[str, Any]] = []
+	starting_after: Optional[str] = None
+	while True:
+		page_args: Dict[str, Any] = {"limit": 100, **filters}
+		if starting_after:
+			page_args["starting_after"] = starting_after
+		page = _as_dict(list_page(**page_args))
+		data = [_as_dict(item) for item in page.get("data") or []]
+		objects.extend(data)
+		if not page.get("has_more") or not data or not data[-1].get("id"):
+			return objects
+		starting_after = data[-1]["id"]
+
+
 def _customer_has_live_stripe_subscription(customer_id: str) -> bool:
-	subscriptions = _as_dict(
-		_stripe_module.Subscription.list(customer=customer_id, status="all", limit=100)  # type: ignore[union-attr]
+	# Every page: a customer with many ended subscriptions can have the live
+	# one past the first hundred.
+	subscriptions = _list_all_pages(
+		_stripe_module.Subscription.list, customer=customer_id, status="all"  # type: ignore[union-attr]
 	)
-	return any(
-		item.get("status") not in _STRIPE_ENDED_STATUSES
-		for item in subscriptions.get("data") or []
-	)
+	return any(item.get("status") not in _STRIPE_ENDED_STATUSES for item in subscriptions)
 
 
 def _expire_open_checkout_sessions(customer_id: str) -> None:
-	sessions = _as_dict(
-		_stripe_module.checkout.Session.list(customer=customer_id, status="open", limit=100)  # type: ignore[union-attr]
+	sessions = _list_all_pages(
+		_stripe_module.checkout.Session.list, customer=customer_id, status="open"  # type: ignore[union-attr]
 	)
-	for session in sessions.get("data") or []:
+	for session in sessions:
 		try:
 			_stripe_module.checkout.Session.expire(session["id"])  # type: ignore[union-attr]
 		except _stripe_error_class() as exc:
@@ -836,18 +851,9 @@ def _after_failed_unpaid_cancel(
 
 def _list_invoices(subscription_id: str, **filters: Any) -> list[dict[str, Any]]:
 	"""Every invoice of a subscription matching ``filters``, across all pages."""
-	invoices: list[dict[str, Any]] = []
-	starting_after: Optional[str] = None
-	while True:
-		page_args: Dict[str, Any] = {"subscription": subscription_id, "limit": 100, **filters}
-		if starting_after:
-			page_args["starting_after"] = starting_after
-		page = _as_dict(_stripe_module.Invoice.list(**page_args))  # type: ignore[union-attr]
-		data = [_as_dict(invoice) for invoice in page.get("data") or []]
-		invoices.extend(data)
-		if not page.get("has_more") or not data or not data[-1].get("id"):
-			return invoices
-		starting_after = data[-1]["id"]
+	return _list_all_pages(
+		_stripe_module.Invoice.list, subscription=subscription_id, **filters  # type: ignore[union-attr]
+	)
 
 
 def _pause_collection(invoice_id: str) -> bool:
@@ -1389,16 +1395,21 @@ def _stripe_subscription_has_ended(subscription_id: Optional[str]) -> bool:
 	"""True when Stripe says this subscription has ended for good.
 
 	Lets a replacement subscription be applied when its event arrives before
-	the old one's deletion event. Anything short of a clear "ended" (an error,
-	a missing status) keeps the old subscription in charge.
+	the old one's deletion event. A live or unclear status (a missing one)
+	keeps the old subscription in charge. A subscription Stripe has no record
+	of can't bill, so it counts as ended. Any other read failure propagates,
+	so the webhook fails and Stripe retries it, rather than the event being
+	acknowledged and a paid replacement dropped for good.
 	"""
 	if not subscription_id:
 		return False
 	try:
 		current = _as_dict(_stripe_module.Subscription.retrieve(subscription_id))  # type: ignore[union-attr]
 	except _stripe_error_class() as exc:
-		logger.warning("Could not read subscription %s from Stripe: %s", subscription_id, exc)
-		return False
+		if getattr(exc, "code", None) == "resource_missing":
+			logger.warning("Subscription %s is unknown to Stripe; treating it as ended", subscription_id)
+			return True
+		raise
 	return isinstance(current, dict) and current.get("status") in _STRIPE_ENDED_STATUSES
 
 

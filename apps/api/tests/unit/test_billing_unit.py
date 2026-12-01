@@ -1993,6 +1993,90 @@ class TestPr748RoundTwentyFiveGuards:
 		]
 
 
+class TestPr748RoundTwentySevenGuards:
+	"""Third-party review, round 27 (PR #748)."""
+
+	@staticmethod
+	def _replacement(customer):
+		return {
+			"id": "sub_new",
+			"customer": customer,
+			"status": "active",
+			"cancel_at_period_end": False,
+			"items": {"data": [{
+				"id": "si_new",
+				"price": {"id": "price_creator_test", "unit_amount": 2500},
+				"current_period_start": 1_796_000_000,
+				"current_period_end": 1_798_592_000,
+			}]},
+		}
+
+	@pytest.mark.asyncio
+	async def test_a_failed_lookup_of_the_old_subscription_fails_the_webhook(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Acknowledging would drop the paid replacement for good; failing lets Stripe retry."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_r27a", "sub_old", tier="pro")
+		bs._stripe_module.Subscription.retrieve.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(bs._stripe_module.error.StripeError):
+			await bs._handle_subscription_updated(test_db, self._replacement("cus_r27a"))
+
+		await test_db.refresh(sub)
+		assert sub.stripe_subscription_id == "sub_old"
+
+	@pytest.mark.asyncio
+	async def test_an_old_subscription_unknown_to_stripe_lets_the_replacement_apply(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_r27b", "sub_old", tier="pro")
+		missing = bs._stripe_module.error.StripeError("No such subscription")
+		missing.code = "resource_missing"
+		bs._stripe_module.Subscription.retrieve.side_effect = missing
+
+		await bs._handle_subscription_updated(test_db, self._replacement("cus_r27b"))
+
+		await test_db.refresh(sub)
+		assert sub.stripe_subscription_id == "sub_new"
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_a_live_subscription_past_the_first_page_blocks_checkout(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Subscription.list.side_effect = lambda **kw: (
+			{"data": [{"id": "sub_live", "status": "active"}], "has_more": False}
+			if kw.get("starting_after") == "sub_old_100"
+			else {"data": [{"id": "sub_old_100", "status": "canceled"}], "has_more": True}
+		)
+		_, _, sub = await _paid_user(test_db, client, bs, "cus_r27c", None, tier=None)
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.create_checkout_session(test_db, sub.user_id, sub.tenant_id, "pro")
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.checkout.Session.create.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_open_checkout_sessions_past_the_first_page_are_expired(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.checkout.Session.list.side_effect = lambda **kw: (
+			{"data": [{"id": "cs_2"}], "has_more": False}
+			if kw.get("starting_after") == "cs_1"
+			else {"data": [{"id": "cs_1"}], "has_more": True}
+		)
+
+		bs._expire_open_checkout_sessions("cus_r27d")
+
+		expired = [c.args[0] for c in bs._stripe_module.checkout.Session.expire.call_args_list]
+		assert expired == ["cs_1", "cs_2"]
+
+
 class TestPr748RoundTwentySixGuards:
 	"""Third-party review, round 26 (PR #748)."""
 

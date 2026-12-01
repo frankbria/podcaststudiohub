@@ -255,7 +255,11 @@ describe('BillingPage', () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/proxy/billing/subscription',
-        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'cancel', at_period_end: true }) })
+        expect.objectContaining({
+          method: 'PATCH',
+          // null says the page showed no Stripe subscription.
+          body: JSON.stringify({ action: 'cancel', at_period_end: true, subscription_id: null }),
+        })
       )
     )
     await waitFor(() => expect(showSuccessToast).toHaveBeenCalledWith("You're now on Free."))

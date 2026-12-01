@@ -256,6 +256,19 @@ async def test_cancel_naming_another_subscription_is_refused(client):
 
 
 @pytest.mark.asyncio
+async def test_cancel_naming_no_subscription_goes_ahead_when_there_is_none(client):
+	"""A page that showed no Stripe subscription can cancel while there still is none."""
+	headers = await register_and_login(client)
+	response = await client.patch(
+		"/billing/subscription",
+		headers=headers,
+		json={"action": "cancel", "at_period_end": True, "subscription_id": None},
+	)
+	assert response.status_code == 200
+	assert response.json()["auto_renew"] is False
+
+
+@pytest.mark.asyncio
 async def test_cancel_subscription_immediately(client):
 	"""Immediate cancel should set status to canceled."""
 	headers = await register_and_login(client)

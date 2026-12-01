@@ -1272,6 +1272,7 @@ class TestPr748RoundFourteenGuards:
 			await bs.cancel_subscription(
 				test_db, user_id, tenant_id, at_period_end=at_period_end,
 				only_if_unpaid=not at_period_end, expected_subscription_id="sub_old_creator",
+				check_subscription=True,
 			)
 
 		assert exc.value.status_code == 409
@@ -1289,11 +1290,90 @@ class TestPr748RoundFourteenGuards:
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r14e", "sub_r14e", "pro")
 
 		sub = await bs.cancel_subscription(
-			test_db, user_id, tenant_id, at_period_end=True, expected_subscription_id="sub_r14e"
+			test_db, user_id, tenant_id, at_period_end=True, expected_subscription_id="sub_r14e",
+			check_subscription=True,
 		)
 
 		assert sub.auto_renew is False
 		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_r14e", cancel_at_period_end=True)
+
+
+class TestPr748RoundFifteenGuards:
+	"""Third-party review, round 15 (PR #748)."""
+
+	_PERIOD = 1764547200
+
+	def _renewed_then_adjustment_voided(self, bs, status: str = "active") -> dict:
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [{"id": "in_cycle", "status": "paid", "billing_reason": "subscription_cycle"}]
+		}
+		return {
+			"id": "sub_r15",
+			"status": status,
+			"latest_invoice": {"id": "in_adjustment", "status": "void"},
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test", "unit_amount": 4900}, "current_period_start": self._PERIOD}]},
+		}
+
+	@pytest.mark.asyncio
+	async def test_ending_an_unpaid_plan_refuses_once_the_period_was_paid(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The page showed it unpaid; the renewal was paid, then an adjustment voided.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_r15a", "sub_r15", "free")
+		bs._stripe_module.Subscription.retrieve.return_value = self._renewed_then_adjustment_voided(bs)
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_a_paused_subscription_with_a_paid_first_invoice_still_ends(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r15b", "sub_r15", "free")
+		bs._stripe_module.Subscription.retrieve.return_value = self._renewed_then_adjustment_voided(bs, "paused")
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_r15")
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_the_webhook_grants_a_paid_period_despite_a_voided_adjustment(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, _, _ = await _paid_user(test_db, client, bs, "cus_r15c", "sub_r15", tier=None)
+		obj = self._renewed_then_adjustment_voided(bs)
+		obj["customer"] = "cus_r15c"
+
+		await bs._handle_subscription_updated(test_db, obj)
+
+		sub = await bs.get_subscription(test_db, user_id)
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_a_page_that_showed_no_subscription_cannot_cancel_a_new_one(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_r15d", "sub_bought_since", "pro")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(
+				test_db, user_id, tenant_id, at_period_end=True,
+				expected_subscription_id=None, check_subscription=True,
+			)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+		await test_db.refresh(sub)
+		assert sub.auto_renew is True
 
 
 class TestRoundTenGuards:

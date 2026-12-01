@@ -116,6 +116,8 @@ async def update_subscription(
 			update_req.at_period_end,
 			only_if_unpaid=update_req.only_if_unpaid,
 			expected_subscription_id=update_req.subscription_id,
+			# Sent as null, it says the page showed no Stripe subscription.
+			check_subscription="subscription_id" in update_req.model_fields_set,
 		)
 	elif update_req.action in ("upgrade", "downgrade", "keep"):
 		if not update_req.tier:

@@ -821,12 +821,14 @@ async def cancel_subscription(
 	at_period_end: bool = True,
 	only_if_unpaid: bool = False,
 	expected_subscription_id: Optional[str] = None,
+	check_subscription: bool = False,
 ) -> BillingSubscription:
 	"""Cancel subscription, in Stripe first when there is a Stripe subscription.
 
-	``expected_subscription_id`` is the Stripe subscription the page showed:
-	when the account's subscription has been replaced since, the cancel is
-	refused, so a page left open can't schedule the new plan's end.
+	With ``check_subscription``, ``expected_subscription_id`` is the Stripe
+	subscription the page showed (None when it showed none): when the
+	account's subscription differs now, the cancel is refused, so a page left
+	open can't end a plan bought since it loaded.
 
 	``only_if_unpaid`` is the billing page's "end my unpaid subscription": it
 	rechecks Stripe and refuses when the subscription has been paid since the
@@ -853,7 +855,7 @@ async def cancel_subscription(
 			.execution_options(populate_existing=True)
 		)
 	).scalar_one()
-	if expected_subscription_id is not None and expected_subscription_id != sub.stripe_subscription_id:
+	if check_subscription and expected_subscription_id != sub.stripe_subscription_id:
 		raise _plan_changed_elsewhere()
 	live = _has_live_stripe_subscription(sub)
 
@@ -874,7 +876,15 @@ async def cancel_subscription(
 						sub.stripe_subscription_id, expand=["latest_invoice"]
 					)
 				)
-				if _paid_since_loaded(stripe_sub):
+				_, shown_latest_status = _latest_invoice_of(stripe_sub)
+				if _paid_since_loaded(stripe_sub) or (
+					shown_latest_status == "void"
+					and stripe_sub.get("status") != "paused"
+					and _period_paid(stripe_sub)
+				):
+					# A void latest invoice is no sign of an unpaid period when
+					# the invoice that opened the period has been paid: a voided
+					# adjustment after the renewal was paid leaves a paid plan.
 					raise HTTPException(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
@@ -1185,7 +1195,12 @@ async def _handle_subscription_updated(
 		sub.tier = SubscriptionTier.FREE
 		sub.price_monthly = None
 	elif stripe_status in _PLAN_GRANTING_STATUSES:
-		if tier is not None and _tier_rank(tier) > _tier_rank(sub.tier) and _latest_invoice_voided(subscription_obj):
+		if (
+			tier is not None
+			and _tier_rank(tier) > _tier_rank(sub.tier)
+			and _latest_invoice_voided(subscription_obj)
+			and not _period_paid(subscription_obj)
+		):
 			# Voiding a past-due subscription's invoice can turn it active in
 			# Stripe without any payment (ending an unpaid subscription voids
 			# before it cancels, and the cancel can fail). Nothing was paid,

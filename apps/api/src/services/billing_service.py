@@ -116,7 +116,7 @@ def _plan_name(tier: str) -> str:
 # Price ids already checked against the catalog, so a busy checkout doesn't
 # read the same Price from Stripe on every request. A Price's amount and
 # interval can't change once created, so a confirmed match stays true.
-_CONFIRMED_PRICE_IDS: set[str] = set()
+_CONFIRMED_PRICE_IDS: set[tuple[str, str]] = set()
 
 
 def _price_matches_catalog(tier: str, price_id: str) -> bool:
@@ -126,7 +126,8 @@ def _price_matches_catalog(tier: str, price_id: str) -> bool:
 	mismatch (a wrong env value, a Price for another amount or interval) would
 	charge customers something other than what they were shown.
 	"""
-	if price_id in _CONFIRMED_PRICE_IDS:
+	# Remembered per plan: one Price matching one plan says nothing about another.
+	if (tier, price_id) in _CONFIRMED_PRICE_IDS:
 		return True
 	# Callers may check the Price before they set the key for their own calls,
 	# and on a fresh worker nothing else has set the SDK's global key yet.
@@ -142,7 +143,7 @@ def _price_matches_catalog(tier: str, price_id: str) -> bool:
 		and recurring.get("interval_count", 1) == 1
 	)
 	if matches:
-		_CONFIRMED_PRICE_IDS.add(price_id)
+		_CONFIRMED_PRICE_IDS.add((tier, price_id))
 	else:
 		logger.error(
 			"Stripe Price %s for the %s plan doesn't match the catalog ($%s/month): "
@@ -575,12 +576,17 @@ def _latest_invoice_of(stripe_sub: dict[str, Any]) -> tuple[str | None, str | No
 def _paid_since_loaded(stripe_sub: dict[str, Any]) -> bool:
 	"""Whether the subscription the page showed as unpaid has been paid since.
 
-	A paid latest invoice is a payment. A paying status is one too, unless the
+	A paused subscription is never paid. Otherwise a paid latest invoice is a
+	payment, and a paying status is one too, unless the
 	latest invoice is void: voiding a past-due subscription's invoice can turn
 	it active in Stripe, so a retry after an earlier attempt voided the invoice
 	and then failed to cancel must not read that as a payment.
 	"""
 	_, latest_status = _latest_invoice_of(stripe_sub)
+	if stripe_sub.get("status") == "paused":
+		# A trial that ended without a payment method pauses with its paid $0
+		# trial invoice as the latest; nothing is being paid for.
+		return False
 	if latest_status == "paid":
 		return True
 	return stripe_sub.get("status") in _PAID_STATUSES and latest_status != "void"
@@ -683,6 +689,18 @@ async def cancel_subscription(
 			detail="only_if_unpaid requires at_period_end to be false.",
 		)
 	sub = await get_or_create_subscription(db, user_id, tenant_id)
+	# Lock the row before deciding anything from it, as plan changes and
+	# webhooks do: a checkout webhook attaching a Stripe subscription then
+	# either commits first (and this sees it live) or waits for this cancel,
+	# so the Free fallback below can never overwrite a plan granted meanwhile.
+	sub = (
+		await db.execute(
+			select(BillingSubscription)
+			.where(BillingSubscription.id == sub.id)
+			.with_for_update()
+			.execution_options(populate_existing=True)
+		)
+	).scalar_one()
 	live = _has_live_stripe_subscription(sub)
 
 	if live and not _stripe_enabled():
@@ -713,7 +731,7 @@ async def cancel_subscription(
 				# are voided after the cancel, so no failure here can leave them
 				# void on a subscription that stays in place.
 				latest_id, latest_status = _latest_invoice_of(stripe_sub)
-				if latest_id and latest_status != "void":
+				if latest_id and latest_status not in ("void", "paid"):
 					_void_or_refuse_if_paid(latest_id)
 			if at_period_end:
 				_stripe_module.Subscription.modify(  # type: ignore[union-attr]

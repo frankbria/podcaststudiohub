@@ -744,6 +744,20 @@ class TestPriceMatchesCatalog:
 		assert seen == [bs._get_stripe_key()]
 		assert seen[0]
 
+	def test_a_match_for_one_plan_does_not_vouch_for_another(
+		self, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# Both plans misconfigured to the $49 Pro Price: Pro passes, Creator ($25) must not.
+		from src.config import settings
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_pro_test", raising=False)
+
+		assert bs._require_price_id("pro") == "price_pro_test"
+		with pytest.raises(HTTPException) as exc:
+			bs._require_price_id("creator")
+
+		assert exc.value.status_code == 503
+
 	def test_a_stripe_error_reading_the_price_is_retryable(self, monkeypatch: pytest.MonkeyPatch) -> None:
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		bs._stripe_module.Price.retrieve.side_effect = bs._stripe_module.error.StripeError("timeout")
@@ -1587,6 +1601,50 @@ class TestCancelCallsStripe:
 
 		assert exc.value.status_code == 503
 		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+
+class TestRoundSevenCancelGuards:
+	"""Third-party review, round 7 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_cancel_locks_the_subscription_row_before_reading_it(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# A checkout webhook attaching a subscription must not be overwritten by
+		# the Free fallback of a cancel that read the row before it.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_lockc", "sub_lockc")
+		locks = []
+		real_execute = test_db.execute
+
+		async def _execute(statement, *args, **kwargs):
+			if "FOR UPDATE" in str(statement) and "billing_subscriptions" in str(statement):
+				locks.append(statement)
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", _execute)
+
+		await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=True)
+
+		assert len(locks) == 1
+
+	@pytest.mark.asyncio
+	async def test_a_paused_subscription_can_be_ended(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# A trial that ended without a card pauses; its latest invoice is the paid $0 trial one.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_pause", "sub_pause")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "paused",
+			"latest_invoice": {"id": "in_trial", "status": "paid"},
+		}
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_pause")
+		assert sub.status == "canceled"
 
 
 class TestCancelWithoutStripe:

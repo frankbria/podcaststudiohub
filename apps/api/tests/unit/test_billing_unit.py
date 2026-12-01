@@ -1879,10 +1879,16 @@ class TestPr748RoundTwentyThreeGuards:
 		bs._stripe_module.Invoice.list.return_value = {
 			"data": [{"id": "in_reset", "status": "paid", "billing_reason": "subscription_update"}]
 		}
-		reset = {"id": "sub_r23", "current_period_start": 1_800_000_000, "billing_cycle_anchor": 1_800_000_000}
+		reset = {
+			"id": "sub_r23", "current_period_start": 1_800_000_000,
+			"billing_cycle_anchor": 1_800_000_000, "start_date": 1_700_000_000,
+		}
 		assert bs._period_paid(reset) is True
 		# Without a reset, a paid update invoice is a proration, not the period.
-		not_reset = {"id": "sub_r23", "current_period_start": 1_800_000_000, "billing_cycle_anchor": 1_700_000_000}
+		not_reset = {
+			"id": "sub_r23", "current_period_start": 1_800_000_000,
+			"billing_cycle_anchor": 1_700_000_000, "start_date": 1_700_000_000,
+		}
 		assert bs._period_paid(not_reset) is False
 
 	@pytest.mark.asyncio
@@ -1942,6 +1948,49 @@ class TestPr748RoundTwentyFourGuards:
 		assert exc.value.status_code == 503
 		bs._stripe_module.Subscription.cancel.assert_not_called()
 		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_draft", auto_advance=True)
+
+
+class TestPr748RoundTwentyFiveGuards:
+	"""Third-party review, round 25 (PR #748)."""
+
+	def test_a_first_period_anchor_is_not_a_reset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [{"id": "in_prorate", "status": "paid", "billing_reason": "subscription_update"}]
+		}
+		first_period = {
+			"id": "sub_r25", "current_period_start": 1_800_000_000,
+			"billing_cycle_anchor": 1_800_000_000, "start_date": 1_800_000_000,
+		}
+		assert bs._period_paid(first_period) is False
+
+	@pytest.mark.asyncio
+	async def test_a_pause_whose_answer_is_lost_is_still_released(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r25b", "sub_r25b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]
+		}
+		# Stripe applied the pause but the answer timed out.
+		bs._stripe_module.Invoice.modify.side_effect = [
+			bs._stripe_module.error.StripeError("timeout"),
+			{"id": "in_older", "status": "open"},
+		]
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		assert bs._stripe_module.Invoice.modify.call_args_list == [
+			call("in_older", auto_advance=False), call("in_older", auto_advance=True),
+		]
 
 
 class TestRoundTenGuards:

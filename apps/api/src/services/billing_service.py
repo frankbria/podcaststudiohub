@@ -1083,8 +1083,20 @@ async def cancel_subscription(
 				]
 				try:
 					for invoice_id in older_open:
-						if _pause_collection(invoice_id):
-							paused_ids.append(invoice_id)
+						# Recorded before the call: if Stripe applies the pause
+						# but its answer is lost, a failed cancel still turns
+						# collection back on (doing so on an invoice that was
+						# never paused changes nothing).
+						paused_ids.append(invoice_id)
+						try:
+							paused = _pause_collection(invoice_id)
+						except HTTPException as refused:
+							# Paid: nothing to turn back on.
+							if refused.status_code == status.HTTP_409_CONFLICT:
+								paused_ids.remove(invoice_id)
+							raise
+						if not paused:
+							paused_ids.remove(invoice_id)
 					# Nothing stops a customer paying an invoice by hand on
 					# Stripe's invoice page (one on hold included), so the
 					# invoices are read once more, before anything is written
@@ -1104,16 +1116,31 @@ async def cancel_subscription(
 					# refuse with 409, before writing anything off, if the
 					# invoice has been paid.
 					held: Optional[bool] = None
-					if latest_id and latest_status == "draft":
-						# A draft already on manual hold stays as it is.
-						if not latest_already_held:
-							held = _hold_draft_invoice(latest_id)
-					elif latest_id and latest_status not in ("void", "paid"):
-						held = _void_or_refuse_if_paid(latest_id)
-					if held is True and latest_id:
-						paused_ids.append(latest_id)
-					elif held is False:
-						latest_void = True
+					# A draft already on manual hold stays as it is.
+					touches_latest = bool(latest_id) and (
+						(latest_status == "draft" and not latest_already_held)
+						or latest_status not in ("draft", "void", "paid")
+					)
+					if touches_latest and latest_id:
+						if latest_status == "draft":
+							# Recorded before the call, as above: a hold whose
+							# answer is lost is still released if the cancel
+							# fails. A paid one is not touched again.
+							paused_ids.append(latest_id)
+							try:
+								held = _hold_draft_invoice(latest_id)
+							except HTTPException as refused:
+								if refused.status_code == status.HTTP_409_CONFLICT:
+									paused_ids.remove(latest_id)
+								raise
+							if held is False:
+								paused_ids.remove(latest_id)
+						else:
+							held = _void_or_refuse_if_paid(latest_id)
+							if held is True and not latest_already_held:
+								paused_ids.append(latest_id)
+						if held is False:
+							latest_void = True
 				except HTTPException as refused:
 					# 409: a payment landed, so the subscription stays as it
 					# was. Otherwise the cancel can be retried.
@@ -1262,9 +1289,16 @@ def _period_paid(subscription_obj: Dict[str, Any]) -> bool:
 		return False
 	reasons: tuple = _PERIOD_BILLING_REASONS
 	anchor = subscription_obj.get("billing_cycle_anchor")
-	if isinstance(anchor, (int, float)) and anchor >= period_start:
+	started = subscription_obj.get("start_date") or subscription_obj.get("created")
+	if (
+		isinstance(anchor, (int, float))
+		and isinstance(started, (int, float))
+		and anchor >= period_start
+		and anchor > started
+	):
 		# The billing cycle was reset during this period (in the Dashboard or
-		# the API): the update's invoice charged for the new period.
+		# the API), after the subscription began: the update's invoice charged
+		# for the new period. A first period's anchor is its start, not a reset.
 		reasons = reasons + ("subscription_update",)
 	return any(
 		invoice.get("billing_reason") in reasons

@@ -1917,6 +1917,33 @@ class TestPr748RoundTwentyThreeGuards:
 		assert sub.id == first_id
 
 
+class TestPr748RoundTwentyFourGuards:
+	"""Third-party review, round 24 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_draft_finalized_under_the_hold_collects_again_when_its_void_fails(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r24a", "sub_r24a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": []}
+		# Finalized just before the hold; the void then fails and it reads open.
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_draft", "status": "open"}
+		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("busy")
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "open"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_draft", auto_advance=True)
+
+
 class TestRoundTenGuards:
 	"""Third-party review, round 10 (PR #748)."""
 

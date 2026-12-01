@@ -750,6 +750,18 @@ def _void_or_refuse_if_paid(invoice_id: str) -> bool:
 	return False
 
 
+def _resume_collection(invoice_id: str) -> None:
+	"""Best effort: turn an invoice's automatic collection back on."""
+	try:
+		_stripe_module.Invoice.modify(invoice_id, auto_advance=True)  # type: ignore[union-attr]
+	except _stripe_error_class() as exc:
+		logger.error(
+			"Could not turn collection back on for invoice %s after a failed cancel; "
+			"turn it on in Stripe: %s",
+			invoice_id, exc,
+		)
+
+
 def _hold_draft_invoice(invoice_id: str) -> bool:
 	"""Keep a draft invoice from finalizing and being charged.
 
@@ -773,7 +785,19 @@ def _hold_draft_invoice(invoice_id: str) -> bool:
 	if held_status == "draft":
 		return True
 	if held_status == "open":
-		return _void_or_refuse_if_paid(invoice_id)
+		# Finalized just before the hold, which still took: the invoice now
+		# has automatic collection off. If voiding it fails short of a
+		# payment, turn collection back on here, since the caller only
+		# records it for release once this returns.
+		try:
+			return _void_or_refuse_if_paid(invoice_id)
+		except HTTPException as refused:
+			if refused.status_code != status.HTTP_409_CONFLICT:
+				_resume_collection(invoice_id)
+			raise
+		except _stripe_error_class():
+			_resume_collection(invoice_id)
+			raise
 	if held_status != "void":
 		# Unknown or missing: read it rather than cancel on a guess.
 		current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]

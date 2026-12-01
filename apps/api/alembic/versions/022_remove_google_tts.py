@@ -13,6 +13,16 @@ cannot leave a deployment holding a configuration it has no credentials for
 row keeps its id, name, owner and default flag, so the episodes and projects
 that point at it keep their link.
 
+The fallback voices are US English whatever language_code a Google row held.
+That is deliberate rather than a mapping table: no deployment of this platform
+ever had Google Cloud credentials, so no Google row has produced audio in any
+language, and the web picker no longer offered these providers. A row's owner
+can pick another voice for a non-English show at any time.
+
+The table is locked before the backfill, so a Google row written by an API
+still running the old code cannot land between the backfill and the new
+constraint and make the constraint fail.
+
 Gemini for script writing (GEMINI_API_KEY, ENGINE_GEMINI_MODEL) is unaffected:
 it has nothing to do with this table.
 
@@ -45,6 +55,9 @@ def upgrade() -> None:
     # as a role that may bypass it; with row_security=off a no-bypass role
     # errors instead of silently touching only the rows of no tenant (#301).
     op.execute("SET LOCAL row_security = off")
+    # Hold writes until the transaction commits (ALTER TABLE takes this lock
+    # anyway; taking it first closes the gap before the backfill).
+    op.execute("LOCK TABLE tts_configurations IN ACCESS EXCLUSIVE MODE")
     op.execute(
         "UPDATE tts_configurations "
         f"SET provider = 'edge', config = '{FALLBACK_CONFIG}'::jsonb "

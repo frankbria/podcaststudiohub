@@ -54,6 +54,14 @@ describe('LoginPage', () => {
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?plan=creator'))
   })
 
+  it('keeps a plan picked on the pricing page on the sign-up link', () => {
+    window.history.replaceState({}, '', '/login?plan=pro')
+
+    render(<LoginPage />)
+
+    expect(screen.getByRole('link', { name: 'Sign up' })).toHaveAttribute('href', '/signup?plan=pro')
+  })
+
   it('returns to the page the sign-in was asked from', async () => {
     window.history.replaceState({}, '', '/login?callbackUrl=%2Fbilling%3Fcheckout%3Dsuccess')
     mockSignIn.mockResolvedValue({ error: null })

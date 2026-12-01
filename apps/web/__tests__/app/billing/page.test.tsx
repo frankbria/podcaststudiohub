@@ -1,3 +1,4 @@
+import { StrictMode } from 'react'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import BillingPage from '@/app/(auth)/billing/page'
@@ -14,7 +15,7 @@ jest.mock('@/lib/toast', () => ({
   showWarningToast: jest.fn(),
 }))
 
-const { showWarningToast, showSuccessToast } = jest.requireMock('@/lib/toast')
+const { showWarningToast, showSuccessToast, showErrorToast } = jest.requireMock('@/lib/toast')
 
 const catalog = {
   plans: [
@@ -177,6 +178,39 @@ describe('BillingPage', () => {
     })
 
     expect(await screen.findByText(/You're on Free/)).toBeInTheDocument()
+  })
+
+  it('reports a failed load even when a discarded earlier read succeeded', async () => {
+    // Strict Mode runs the load effect twice: the first read is discarded by
+    // its cleanup and succeeds, the second (the one that counts) fails.
+    let releaseFirst: (value: unknown) => void = () => {}
+    let releaseSecond: (value: unknown) => void = () => {}
+    let reads = 0
+    global.fetch = jest.fn((url: string) => {
+      if (url.endsWith('/billing/plans')) return json(catalog)
+      reads += 1
+      return new Promise((resolve) => {
+        if (reads === 1) releaseFirst = resolve
+        else releaseSecond = resolve
+      })
+    }) as unknown as typeof fetch
+
+    render(
+      <StrictMode>
+        <BillingPage />
+      </StrictMode>
+    )
+    await waitFor(() => expect(reads).toBe(2))
+
+    await act(async () => {
+      releaseFirst({ ok: true, json: async () => overview('free', null) })
+    })
+    await act(async () => {
+      releaseSecond({ ok: false, json: async () => ({}) })
+    })
+
+    expect(await screen.findByText('Your plan could not be loaded. Please try again.')).toBeInTheDocument()
+    expect(showErrorToast).toHaveBeenCalledWith('Failed to load your plan')
   })
 
   it('stops loading once polling gives up even if no read succeeded', async () => {

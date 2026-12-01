@@ -3,6 +3,7 @@ Unit tests for billing service, usage service, and pricing config.
 These tests do not require a database connection.
 """
 
+import time
 import types
 from typing import Any, Callable
 from unittest.mock import MagicMock, call
@@ -1456,7 +1457,7 @@ class TestPr748RoundSeventeenGuards:
 	"""Third-party review, round 17 (PR #748)."""
 
 	@pytest.mark.asyncio
-	async def test_an_older_invoice_paid_mid_cancel_keeps_the_plan_and_releases_the_draft(
+	async def test_an_older_invoice_paid_mid_cancel_keeps_the_plan_and_the_draft(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
 		# The newest renewal is a draft (held); an older open renewal invoice
@@ -1467,7 +1468,7 @@ class TestPr748RoundSeventeenGuards:
 			"status": "past_due",
 			"latest_invoice": {"id": "in_draft", "status": "draft"},
 		}
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older", "status": "open"}]}
 		bs._stripe_module.Invoice.modify.return_value = {"status": "draft"}
 		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("not open")
 		bs._stripe_module.Invoice.retrieve.return_value = {"status": "paid"}
@@ -1480,7 +1481,8 @@ class TestPr748RoundSeventeenGuards:
 		assert exc.value.status_code == 409
 		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_older")
 		bs._stripe_module.Subscription.cancel.assert_not_called()
-		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_draft", auto_advance=True)
+		# Older invoices go first, so the draft was never touched.
+		bs._stripe_module.Invoice.modify.assert_not_called()
 
 	@pytest.mark.asyncio
 	async def test_open_invoices_are_read_across_pages(
@@ -1492,19 +1494,21 @@ class TestPr748RoundSeventeenGuards:
 			"status": "past_due",
 			"latest_invoice": {"id": "in_latest", "status": "open"},
 		}
+		# Newest first, as Stripe lists them.
 		bs._stripe_module.Invoice.list.side_effect = [
-			{"data": [{"id": "in_a"}], "has_more": True},
-			{"data": [{"id": "in_b"}], "has_more": False},
+			{"data": [{"id": "in_latest", "status": "open"}, {"id": "in_b", "status": "open"}], "has_more": True},
+			{"data": [{"id": "in_a", "status": "open"}], "has_more": False},
 			{"data": []},
 		]
 
 		await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
+		# Oldest first, the current period's invoice last.
 		assert bs._stripe_module.Invoice.void_invoice.call_args_list == [
-			call("in_latest"), call("in_a"), call("in_b"),
+			call("in_a"), call("in_b"), call("in_latest"),
 		]
 		assert bs._stripe_module.Invoice.list.call_args_list[1] == call(
-			subscription="sub_r17b", limit=100, status="open", starting_after="in_a"
+			subscription="sub_r17b", limit=100, starting_after="in_b"
 		)
 
 	@pytest.mark.asyncio
@@ -1529,6 +1533,95 @@ class TestPr748RoundSeventeenGuards:
 
 		assert sub.auto_renew is True
 		assert bs._stripe_module.Invoice.list.call_args_list[1].kwargs["starting_after"] == "in_adj99"
+
+
+class TestPr748RoundEighteenGuards:
+	"""Third-party review, round 18 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_an_invoice_paid_just_before_the_list_refuses_the_cancel(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# An older invoice was collected after the status check, so it no
+		# longer shows as open; its fresh payment still stops the cancel.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r18a", "sub_r18a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+		just_now = int(time.time())
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [
+				{"id": "in_draft", "status": "draft"},
+				{"id": "in_older", "status": "paid", "amount_paid": 2500, "status_transitions": {"paid_at": just_now}},
+			]
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.modify.assert_not_called()
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_old_payments_and_free_invoices_do_not_block_the_cancel(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r18b", "sub_r18b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		now = int(time.time())
+		bs._stripe_module.Invoice.list.side_effect = [
+			{
+				"data": [
+					{"id": "in_latest", "status": "open"},
+					{"id": "in_zero", "status": "paid", "amount_paid": 0, "status_transitions": {"paid_at": now}},
+					{"id": "in_last_month", "status": "paid", "amount_paid": 2500, "status_transitions": {"paid_at": now - 30 * 86400}},
+				]
+			},
+			{"data": []},
+		]
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert sub.status == "canceled"
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
+
+	@pytest.mark.asyncio
+	async def test_a_payment_midway_leaves_the_current_invoice_collectible(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The current period's invoice is voided last, so a payment that
+		# lands on an older one leaves it open rather than void.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r18c", "sub_r18c")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]
+		}
+
+		def void(invoice_id: str) -> None:
+			if invoice_id == "in_older":
+				raise bs._stripe_module.error.StripeError("not open")
+
+		bs._stripe_module.Invoice.void_invoice.side_effect = void
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "paid"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_older")
+		bs._stripe_module.Subscription.cancel.assert_not_called()
 
 
 class TestRoundTenGuards:
@@ -1975,7 +2068,7 @@ class TestCancelCallsStripe:
 	async def test_ending_an_unpaid_subscription_voids_what_it_owes_then_cancels(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
-		# Every open invoice is voided before the cancel, the latest first:
+		# Every open invoice is voided before the cancel, the oldest first:
 		# voiding is the guard against a racing payment on any of them.
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c4", "sub_c4")
@@ -1985,7 +2078,7 @@ class TestCancelCallsStripe:
 		}
 		# Before the cancel both are open; after it nothing is left.
 		bs._stripe_module.Invoice.list.side_effect = [
-			{"data": [{"id": "in_latest"}, {"id": "in_older"}]},
+			{"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]},
 			{"data": []},
 		]
 		order: list[str] = []
@@ -1994,7 +2087,7 @@ class TestCancelCallsStripe:
 
 		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
-		assert order == ["void in_latest", "void in_older", "cancel sub_c4"]
+		assert order == ["void in_older", "void in_latest", "cancel sub_c4"]
 		assert sub.status == "canceled"
 		assert sub.tier == "free"
 
@@ -2033,7 +2126,7 @@ class TestCancelCallsStripe:
 			"status": "past_due",
 			"latest_invoice": {"id": "in_latest", "status": "open"},
 		}
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older", "status": "open"}]}
 
 		def void(invoice_id: str) -> None:
 			if invoice_id == "in_older":
@@ -2047,8 +2140,10 @@ class TestCancelCallsStripe:
 
 		assert exc.value.status_code == 503
 		bs._stripe_module.Subscription.cancel.assert_not_called()
-		# The latest invoice is already void, so renewal is stopped instead.
-		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c11", cancel_at_period_end=True)
+		# Older invoices go first, so the current one is still collectible
+		# and the subscription is left as it was.
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_older")
+		bs._stripe_module.Subscription.modify.assert_not_called()
 
 	@pytest.mark.asyncio
 	async def test_a_retry_after_the_invoice_was_voided_still_cancels(
@@ -2114,7 +2209,7 @@ class TestCancelCallsStripe:
 			{"status": "past_due"},
 			{"status": "past_due"},
 		]
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older", "status": "open"}]}
 		bs._stripe_module.Subscription.cancel.side_effect = bs._stripe_module.error.StripeError("timeout")
 
 		with pytest.raises(HTTPException) as exc:
@@ -2123,7 +2218,7 @@ class TestCancelCallsStripe:
 		assert exc.value.status_code == 503
 		assert bs._stripe_module.Subscription.cancel.call_count == 2
 		# Every open invoice was voided before the cancel was tried.
-		assert bs._stripe_module.Invoice.void_invoice.call_args_list == [call("in_latest"), call("in_older")]
+		assert bs._stripe_module.Invoice.void_invoice.call_args_list == [call("in_older"), call("in_latest")]
 		# The voided invoice can't come back, so renewal is stopped instead.
 		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c15", cancel_at_period_end=True)
 

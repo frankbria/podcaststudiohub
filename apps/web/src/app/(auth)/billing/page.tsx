@@ -80,14 +80,19 @@ function BillingContent() {
   // plan change) and finish out of order. A successful read is shown only if
   // no later-started one has been shown already, so a slow early read can't
   // put back an older plan; a failed read never replaces a plan on screen.
+  // A read counts as shown only when its caller shows it (show() returns
+  // true), so one a cancelled effect discards can't hide a later failure.
   const startedReads = useRef(0)
   const shownRead = useRef(0)
   const loadLatest = useCallback(async () => {
     const read = ++startedReads.current
     const result = await loadBilling()
-    const fresh = result !== null && read > shownRead.current
-    if (fresh) shownRead.current = read
-    return { result, fresh }
+    const show = () => {
+      if (result === null || read <= shownRead.current) return false
+      shownRead.current = read
+      return true
+    }
+    return { result, show }
   }, [])
 
   // A failure is worth saying only while nothing has been shown yet.
@@ -98,24 +103,24 @@ function BillingContent() {
   }, [])
 
   const refresh = useCallback(async () => {
-    const { result, fresh } = await loadLatest()
+    const { result, show } = await loadLatest()
     if (!result) {
       // The plan already on screen stays; only the failure is reported.
       showErrorToast("Failed to load your plan")
       setLoading(false)
       return
     }
-    if (!fresh) return
+    if (!show()) return
     setData(result)
     setLoading(false)
   }, [loadLatest])
 
   useEffect(() => {
     let cancelled = false
-    void loadLatest().then(({ result, fresh }) => {
+    void loadLatest().then(({ result, show }) => {
       if (cancelled) return
       if (!result) return showFailure()
-      if (!fresh) return
+      if (!show()) return
       setData(result)
       setLoading(false)
     })
@@ -140,10 +145,10 @@ function BillingContent() {
     let timer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
       attempts += 1
-      const { result, fresh } = await loadLatest()
+      const { result, show } = await loadLatest()
       if (cancelled) return
       if (result) {
-        if (fresh) {
+        if (show()) {
           setData(result)
           setLoading(false)
         }

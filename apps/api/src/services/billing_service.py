@@ -689,6 +689,19 @@ def _paid_since_loaded(stripe_sub: dict[str, Any]) -> bool:
 	return stripe_sub.get("status") in _PAID_STATUSES and latest_status != "void"
 
 
+# How far back a payment counts as landing after the page was loaded: covers
+# a page left open a few minutes and the gap between Stripe's clock and ours.
+_RECENT_PAYMENT_SECONDS = 300
+
+
+def _paid_recently(invoice: Dict[str, Any], checked_at: int) -> bool:
+	"""Whether an invoice took money shortly before ``checked_at`` or after it."""
+	if invoice.get("status") != "paid" or not (invoice.get("amount_paid") or 0) > 0:
+		return False
+	paid_at = (invoice.get("status_transitions") or {}).get("paid_at")
+	return isinstance(paid_at, (int, float)) and paid_at >= checked_at - _RECENT_PAYMENT_SECONDS
+
+
 def _void_or_refuse_if_paid(invoice_id: str) -> None:
 	"""Void an invoice, refusing with 409 if a payment beat us to it.
 
@@ -936,6 +949,7 @@ async def cancel_subscription(
 		voided_any = False
 		try:
 			if only_if_unpaid:
+				checked_at = int(utcnow().timestamp())
 				stripe_sub = _as_dict(
 					_stripe_module.Subscription.retrieve(  # type: ignore[union-attr]
 						sub.stripe_subscription_id, expand=["latest_invoice"]
@@ -954,25 +968,37 @@ async def cancel_subscription(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
 					)
-				# Every invoice that could still be paid is voided (or, for a
-				# draft, held) before the cancel, the latest first: voiding is
-				# what settles the race with a payment, since a paid invoice
-				# refuses the void and the cancel stops there with 409.
+				# Every invoice is read whatever its status: one paid just now
+				# (after the page loaded, or between the check above and this
+				# read) has already left the open ones, and is a payment.
 				latest_id, latest_status = _latest_invoice_of(stripe_sub)
+				invoices = _list_invoices(sub.stripe_subscription_id)
+				if any(_paid_recently(invoice, checked_at) for invoice in invoices):
+					raise HTTPException(
+						status_code=status.HTTP_409_CONFLICT,
+						detail=_PAID_SINCE_LOADED,
+					)
+				# Stripe lists newest first; older ones are voided first.
 				older_open = [
 					invoice["id"]
-					for invoice in _list_invoices(sub.stripe_subscription_id, status="open")
-					if invoice.get("id") and invoice["id"] != latest_id
+					for invoice in reversed(invoices)
+					if invoice.get("status") == "open" and invoice.get("id") and invoice["id"] != latest_id
 				]
+				# Everything that could still be paid is voided (a draft is
+				# held) before the cancel: voiding settles the race with a
+				# payment, since a paid invoice refuses the void and the cancel
+				# stops there with 409. The oldest go first and the current
+				# period's invoice last, so a payment landing midway leaves at
+				# worst old debts void, never the period just paid for.
 				try:
+					for invoice_id in older_open:
+						_void_or_refuse_if_paid(invoice_id)
+						voided_any = True
 					if latest_id and latest_status == "draft":
 						if _hold_draft_invoice(latest_id):
 							held_draft_id = latest_id
 					elif latest_id and latest_status not in ("void", "paid"):
 						_void_or_refuse_if_paid(latest_id)
-						voided_any = True
-					for invoice_id in older_open:
-						_void_or_refuse_if_paid(invoice_id)
 						voided_any = True
 				except HTTPException as refused:
 					if refused.status_code == status.HTTP_409_CONFLICT:

@@ -1,6 +1,7 @@
 """Billing service: Stripe integration and subscription management"""
 
 import logging
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, Optional
@@ -770,17 +771,17 @@ def _hold_draft_invoice(invoice_id: str) -> bool:
 
 
 def _after_failed_unpaid_cancel(
-	subscription_id: str, user_id: UUID, held_draft_id: Optional[str], stop_renewal: bool
+	subscription_id: str, user_id: UUID, paused_ids: list[str], stop_renewal: bool
 ) -> None:
 	"""Leave a subscription whose unpaid cancel failed in the safest state.
 
-	A held draft is released so a live subscription is billed as before.
-	When an invoice is already void, which can't be undone, the subscription
-	is at least kept from renewing into a new charge (``stop_renewal``); a
-	retry of the button still ends it now.
+	Invoices this click stopped from collecting collect again, so a live
+	subscription is billed as before. When the latest invoice is void, which
+	can't be undone, the subscription is at least kept from renewing into a
+	new charge (``stop_renewal``); a retry of the button still ends it now.
 	"""
-	if held_draft_id:
-		_release_held_draft(held_draft_id, user_id)
+	for invoice_id in paused_ids:
+		_release_held_draft(invoice_id, user_id)
 	if stop_renewal:
 		_stop_renewal_after_failed_cancel(subscription_id, user_id)
 
@@ -801,16 +802,34 @@ def _list_invoices(subscription_id: str, **filters: Any) -> list[dict[str, Any]]
 		starting_after = data[-1]["id"]
 
 
+def _pause_collection(invoice_id: str) -> bool:
+	"""Stop Stripe collecting an open invoice, reversibly, for a pending cancel.
+
+	Returns True when it was stopped (``_release_held_draft`` turns it back
+	on), False when the invoice turned out void already. A payment that beat
+	the update refuses with 409, as a failed void does.
+	"""
+	paused = _as_dict(
+		_stripe_module.Invoice.modify(invoice_id, auto_advance=False)  # type: ignore[union-attr]
+	)
+	paused_status = paused.get("status")
+	if paused_status == "paid":
+		raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_PAID_SINCE_LOADED)
+	return paused_status != "void"
+
+
 def _release_held_draft(invoice_id: str, user_id: UUID) -> None:
-	"""Best effort: let a draft held for a cancel that then failed finalize again.
+	"""Best effort: let an invoice held for a cancel that then failed collect again.
 
 	The subscription stays live, so its invoice should be collected as usual.
+	Only invoices this click held are released; one already on manual hold
+	is never touched.
 	"""
 	try:
 		_stripe_module.Invoice.modify(invoice_id, auto_advance=True)  # type: ignore[union-attr]
 	except _stripe_error_class() as exc:
 		logger.error(
-			"Cancel of unpaid subscription for user %s failed and its held draft invoice %s "
+			"Cancel of unpaid subscription for user %s failed and its held invoice %s "
 			"could not be released; turn its automatic collection back on in Stripe: %s",
 			user_id, invoice_id, exc,
 		)
@@ -945,11 +964,14 @@ async def cancel_subscription(
 
 	if live:
 		_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
-		held_draft_id: Optional[str] = None
-		voided_any = False
+		# Invoices whose automatic collection this click turned off; turned
+		# back on if the subscription ends up staying.
+		paused_ids: list[str] = []
+		latest_void = False
 		try:
 			if only_if_unpaid:
-				checked_at = int(utcnow().timestamp())
+				# Epoch seconds, as Stripe's timestamps are.
+				checked_at = int(time.time())
 				stripe_sub = _as_dict(
 					_stripe_module.Subscription.retrieve(  # type: ignore[union-attr]
 						sub.stripe_subscription_id, expand=["latest_invoice"]
@@ -978,51 +1000,46 @@ async def cancel_subscription(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
 					)
-				# Stripe lists newest first; older ones are voided first.
+				latest = stripe_sub.get("latest_invoice")
+				latest_already_held = isinstance(latest, dict) and latest.get("auto_advance") is False
+				latest_void = latest_status == "void"
+				# Older open invoices stop collecting, reversibly, before the
+				# cancel: a payment that beats this is caught (the update
+				# shows it paid and the cancel stops with 409), and if the
+				# subscription stays they collect again as before. They are
+				# voided only once the cancel has happened. The current
+				# period's invoice is the one voided now, and last, so a
+				# refused cancel never leaves any invoice written off.
 				older_open = [
 					invoice["id"]
-					for invoice in reversed(invoices)
-					if invoice.get("status") == "open" and invoice.get("id") and invoice["id"] != latest_id
+					for invoice in invoices
+					if invoice.get("status") == "open"
+					and invoice.get("id")
+					and invoice["id"] != latest_id
+					and invoice.get("auto_advance") is not False
 				]
-				# Everything that could still be paid is voided (a draft is
-				# held) before the cancel: voiding settles the race with a
-				# payment, since a paid invoice refuses the void and the cancel
-				# stops there with 409. The oldest go first and the current
-				# period's invoice last, so a payment landing midway leaves at
-				# worst old debts void, never the period just paid for.
 				try:
 					for invoice_id in older_open:
-						_void_or_refuse_if_paid(invoice_id)
-						voided_any = True
+						if _pause_collection(invoice_id):
+							paused_ids.append(invoice_id)
 					if latest_id and latest_status == "draft":
-						if _hold_draft_invoice(latest_id):
-							held_draft_id = latest_id
+						# A draft already on manual hold stays as it is.
+						if not latest_already_held and _hold_draft_invoice(latest_id):
+							paused_ids.append(latest_id)
 					elif latest_id and latest_status not in ("void", "paid"):
 						_void_or_refuse_if_paid(latest_id)
-						voided_any = True
+						latest_void = True
 				except HTTPException as refused:
-					if refused.status_code == status.HTTP_409_CONFLICT:
-						# A payment landed, so the subscription stays: a held
-						# draft goes back to normal. Invoices voided before it
-						# can't be restored and need a look.
-						if held_draft_id:
-							_release_held_draft(held_draft_id, user_id)
-						if voided_any:
-							logger.error(
-								"A payment landed while ending unpaid subscription %s for user %s, "
-								"after some of its invoices were voided; check them in Stripe",
-								sub.stripe_subscription_id, user_id,
-							)
-					else:
-						_after_failed_unpaid_cancel(
-							sub.stripe_subscription_id, user_id, held_draft_id,
-							stop_renewal=voided_any or latest_status == "void",
-						)
+					# 409: a payment landed, so the subscription stays as it
+					# was. Otherwise the cancel can be retried.
+					_after_failed_unpaid_cancel(
+						sub.stripe_subscription_id, user_id, paused_ids,
+						stop_renewal=refused.status_code != status.HTTP_409_CONFLICT and latest_void,
+					)
 					raise
 				except _stripe_error_class():
 					_after_failed_unpaid_cancel(
-						sub.stripe_subscription_id, user_id, held_draft_id,
-						stop_renewal=voided_any or latest_status == "void",
+						sub.stripe_subscription_id, user_id, paused_ids, stop_renewal=latest_void,
 					)
 					raise
 			if at_period_end:
@@ -1034,11 +1051,8 @@ async def cancel_subscription(
 					_cancel_now(sub.stripe_subscription_id, retry=only_if_unpaid)
 				except _stripe_error_class():
 					if only_if_unpaid:
-						# Without a held draft, the latest invoice is void (by
-						# this click or an earlier one) and can't be restored.
 						_after_failed_unpaid_cancel(
-							sub.stripe_subscription_id, user_id, held_draft_id,
-							stop_renewal=voided_any or not held_draft_id,
+							sub.stripe_subscription_id, user_id, paused_ids, stop_renewal=latest_void,
 						)
 					raise
 				if only_if_unpaid:

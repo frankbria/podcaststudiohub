@@ -1005,6 +1005,47 @@ describe('EpisodePage TTS config creation', () => {
     )
   })
 
+  it('ignores a plan answer that lands after its dialog was closed', async () => {
+    const freePlan = {
+      subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+      usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+      features: { tts_providers: ['openai', 'edge'] },
+    }
+    const proPlan = { ...freePlan, subscription: { ...freePlan.subscription, tier: 'pro' }, features: { tts_providers: 'all' } }
+    let finishFreeBody: () => void = () => {}
+    let planReads = 0
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => {
+        planReads += 1
+        if (planReads === 1) {
+          // The first answer is Free, and its body stalls until the dialog has reopened.
+          return Promise.resolve({
+            ok: true,
+            json: () => new Promise((resolve) => { finishFreeBody = () => resolve(freePlan) }),
+          })
+        }
+        return Promise.resolve({ ok: true, json: async () => proPlan })
+      }
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await waitFor(() => expect(planReads).toBe(1))
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument())
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await waitFor(() => expect(planReads).toBe(2))
+
+    await act(async () => {
+      finishFreeBody()
+    })
+
+    expect(screen.queryByText(/premium elevenlabs voices come with the creator and pro plans/i)).not.toBeInTheDocument()
+  })
+
   it('keeps an ElevenLabs pick but blocks saving it when a late plan answer leaves it out', async () => {
     let answerPlan: (value: unknown) => void = () => {}
     const planAnswer = new Promise((resolve) => {

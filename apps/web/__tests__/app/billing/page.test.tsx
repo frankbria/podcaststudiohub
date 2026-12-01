@@ -149,6 +149,53 @@ describe('BillingPage', () => {
     expect(screen.getByText(/You're on Pro/)).toBeInTheDocument()
   })
 
+  it('still shows a slow first read when a later poll failed first', async () => {
+    jest.useFakeTimers()
+    mockSearch = 'checkout=success'
+    let releaseFirst: (value: unknown) => void = () => {}
+    let reads = 0
+    global.fetch = jest.fn((url: string) => {
+      if (url.endsWith('/billing/plans')) return json(catalog)
+      reads += 1
+      if (reads === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      // Every poll fails.
+      return json({}, false)
+    }) as unknown as typeof fetch
+
+    render(<BillingPage />)
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(3000)
+    })
+    expect(reads).toBeGreaterThan(1)
+
+    await act(async () => {
+      releaseFirst({ ok: true, json: async () => overview('free', null) })
+    })
+
+    expect(await screen.findByText(/You're on Free/)).toBeInTheDocument()
+  })
+
+  it('stops loading once polling gives up even if no read succeeded', async () => {
+    jest.useFakeTimers()
+    mockSearch = 'checkout=success'
+    global.fetch = jest.fn((url: string) => {
+      if (url.endsWith('/billing/plans')) return json(catalog)
+      return json({}, false)
+    }) as unknown as typeof fetch
+
+    render(<BillingPage />)
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(61000)
+    })
+
+    expect(screen.getByText('Your plan could not be loaded. Please try again.')).toBeInTheDocument()
+    expect(showWarningToast).toHaveBeenCalledTimes(1)
+  })
+
   it('says so when the plan still has not updated after a minute', async () => {
     jest.useFakeTimers()
     mockSearch = 'checkout=success'

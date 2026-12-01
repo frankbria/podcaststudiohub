@@ -715,6 +715,25 @@ def _cancel_now(subscription_id: str, retry: bool) -> None:
 				raise
 
 
+def _stop_renewal_after_failed_cancel(subscription_id: str, user_id: UUID) -> None:
+	"""Best effort: schedule a subscription's end when cancelling it now failed."""
+	try:
+		_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+			subscription_id, cancel_at_period_end=True
+		)
+		logger.error(
+			"Cancel of unpaid subscription %s for user %s failed after its invoice was voided; "
+			"set it to end at the period's close instead",
+			subscription_id, user_id,
+		)
+	except _stripe_error_class() as exc:
+		logger.error(
+			"Cancel of unpaid subscription %s for user %s failed after its invoice was voided, "
+			"and scheduling its end failed too; it needs cancelling in Stripe: %s",
+			subscription_id, user_id, exc,
+		)
+
+
 _PAID_SINCE_LOADED = "Your payment has gone through. Reload this page to see your plan."
 _BILLING_UNREACHABLE = "Billing couldn't be reached just now, so your plan hasn't changed. Try again in a moment."
 
@@ -790,7 +809,16 @@ async def cancel_subscription(
 					sub.stripe_subscription_id, cancel_at_period_end=True
 				)
 			else:
-				_cancel_now(sub.stripe_subscription_id, retry=only_if_unpaid)
+				try:
+					_cancel_now(sub.stripe_subscription_id, retry=only_if_unpaid)
+				except _stripe_error_class():
+					if only_if_unpaid:
+						# The latest invoice is already void and can't be
+						# restored, so at least stop the subscription from
+						# renewing into a new charge; a retry of this button
+						# still ends it now.
+						_stop_renewal_after_failed_cancel(sub.stripe_subscription_id, user_id)
+					raise
 				if only_if_unpaid:
 					_void_leftover_invoices(sub.stripe_subscription_id, user_id)
 		except _stripe_error_class() as exc:

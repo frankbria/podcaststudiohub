@@ -1638,6 +1638,28 @@ class TestCancelCallsStripe:
 		assert bs._stripe_module.Subscription.cancel.call_count == 2
 		# Older invoices are left alone while the subscription stays.
 		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
+		# The voided invoice can't come back, so renewal is stopped instead.
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c15", cancel_at_period_end=True)
+
+	@pytest.mark.asyncio
+	async def test_a_failed_fallback_after_a_failed_cancel_still_answers_503(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c16", "sub_c16")
+		bs._stripe_module.Subscription.retrieve.side_effect = [
+			{"status": "past_due", "latest_invoice": {"id": "in_latest", "status": "open"}},
+			{"status": "past_due"},
+			{"status": "past_due"},
+		]
+		bs._stripe_module.Subscription.cancel.side_effect = bs._stripe_module.error.StripeError("timeout")
+		bs._stripe_module.Subscription.modify.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c16", cancel_at_period_end=True)
 
 	@pytest.mark.asyncio
 	async def test_a_payment_that_lands_before_the_invoice_listing_keeps_the_plan(

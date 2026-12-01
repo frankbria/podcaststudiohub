@@ -72,23 +72,35 @@ function BillingContent() {
   const [busyPlan, setBusyPlan] = useState<string | null>(null)
 
   // Reads can overlap (the first load, checkout polling, a refresh after a
-  // plan change) and finish out of order; only the most recently started one
-  // that has finished is shown, so a slow early read can't put back an older
-  // plan after a newer one appeared.
+  // plan change) and finish out of order. A successful read is shown only if
+  // no later-started one has been shown already, so a slow early read can't
+  // put back an older plan; a failed read never replaces a plan on screen.
   const startedReads = useRef(0)
   const shownRead = useRef(0)
   const loadLatest = useCallback(async () => {
     const read = ++startedReads.current
     const result = await loadBilling()
-    const fresh = read > shownRead.current
+    const fresh = result !== null && read > shownRead.current
     if (fresh) shownRead.current = read
     return { result, fresh }
   }, [])
 
+  // A failure is worth saying only while nothing has been shown yet.
+  const showFailure = useCallback(() => {
+    if (shownRead.current > 0) return
+    showErrorToast("Failed to load your plan")
+    setLoading(false)
+  }, [])
+
   const refresh = useCallback(async () => {
     const { result, fresh } = await loadLatest()
+    if (!result) {
+      // The plan already on screen stays; only the failure is reported.
+      showErrorToast("Failed to load your plan")
+      setLoading(false)
+      return
+    }
     if (!fresh) return
-    if (!result) showErrorToast("Failed to load your plan")
     setData(result)
     setLoading(false)
   }, [loadLatest])
@@ -96,15 +108,16 @@ function BillingContent() {
   useEffect(() => {
     let cancelled = false
     void loadLatest().then(({ result, fresh }) => {
-      if (cancelled || !fresh) return
-      if (!result) showErrorToast("Failed to load your plan")
+      if (cancelled) return
+      if (!result) return showFailure()
+      if (!fresh) return
       setData(result)
       setLoading(false)
     })
     return () => {
       cancelled = true
     }
-  }, [loadLatest])
+  }, [loadLatest, showFailure])
 
   // Stripe sends the browser back here; the plan itself changes when Stripe's
   // webhook arrives, which can lag the redirect, so keep re-reading until the
@@ -135,6 +148,7 @@ function BillingContent() {
       }
       if (attempts >= CHECKOUT_POLL_ATTEMPTS) {
         showWarningToast("Your plan hasn't updated yet. Reload this page in a minute to see it.")
+        setLoading(false)
         return
       }
       timer = setTimeout(() => void poll(), CHECKOUT_POLL_MS)

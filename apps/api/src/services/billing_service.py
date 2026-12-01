@@ -141,19 +141,24 @@ def _price_matches_catalog(tier: str, price_id: str) -> bool:
 		and (price.get("currency") or "").lower() == "usd"
 		and recurring.get("interval") == "month"
 		and recurring.get("interval_count", 1) == 1
+		# A metered Price can't be sold as one flat seat (Checkout refuses
+		# quantity 1 for it), so only a licensed, per-unit Price matches.
+		and recurring.get("usage_type", "licensed") == "licensed"
+		and price.get("billing_scheme", "per_unit") == "per_unit"
 	)
 	if matches:
 		_CONFIRMED_PRICE_IDS.add((tier, price_id))
 	else:
 		logger.error(
 			"Stripe Price %s for the %s plan doesn't match the catalog ($%s/month): "
-			"amount=%s currency=%s recurring=%s active=%s",
+			"amount=%s currency=%s recurring=%s scheme=%s active=%s",
 			price_id,
 			tier,
 			PRICING_TIERS[tier]["price_monthly"],
 			price.get("unit_amount"),
 			price.get("currency"),
 			recurring,
+			price.get("billing_scheme"),
 			price.get("active"),
 		)
 	return bool(matches)

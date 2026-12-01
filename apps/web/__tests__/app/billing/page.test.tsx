@@ -119,6 +119,36 @@ describe('BillingPage', () => {
     await waitFor(() => expect(screen.getByText(/You're on Pro/)).toBeInTheDocument())
   })
 
+  it('does not let a slow first read put back the old plan', async () => {
+    jest.useFakeTimers()
+    mockSearch = 'checkout=success'
+    let releaseFirst: (value: unknown) => void = () => {}
+    let reads = 0
+    global.fetch = jest.fn((url: string) => {
+      if (url.endsWith('/billing/plans')) return json(catalog)
+      reads += 1
+      if (reads === 1) {
+        // The first read (Free) is slow and finishes after the poll saw Pro.
+        return new Promise((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      return json(overview('pro', 'sub_1'))
+    }) as unknown as typeof fetch
+
+    render(<BillingPage />)
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(3000)
+    })
+    await waitFor(() => expect(screen.getByText(/You're on Pro/)).toBeInTheDocument())
+
+    await act(async () => {
+      releaseFirst({ ok: true, json: async () => overview('free', null) })
+    })
+
+    expect(screen.getByText(/You're on Pro/)).toBeInTheDocument()
+  })
+
   it('says so when the plan still has not updated after a minute', async () => {
     jest.useFakeTimers()
     mockSearch = 'checkout=success'

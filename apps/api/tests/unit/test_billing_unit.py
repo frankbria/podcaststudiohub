@@ -713,6 +713,8 @@ class TestPriceMatchesCatalog:
 			{"unit_amount": 3000},
 			{"currency": "eur"},
 			{"recurring": {"interval": "year", "interval_count": 1}},
+			{"recurring": {"interval": "month", "interval_count": 1, "usage_type": "metered"}},
+			{"billing_scheme": "tiered"},
 			{"active": False},
 		],
 	)

@@ -1,6 +1,6 @@
 "use client"
 
-import { Suspense, useCallback, useEffect, useState } from "react"
+import { Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
@@ -71,17 +71,32 @@ function BillingContent() {
   const [loading, setLoading] = useState(true)
   const [busyPlan, setBusyPlan] = useState<string | null>(null)
 
-  const refresh = useCallback(async () => {
+  // Reads can overlap (the first load, checkout polling, a refresh after a
+  // plan change) and finish out of order; only the most recently started one
+  // that has finished is shown, so a slow early read can't put back an older
+  // plan after a newer one appeared.
+  const startedReads = useRef(0)
+  const shownRead = useRef(0)
+  const loadLatest = useCallback(async () => {
+    const read = ++startedReads.current
     const result = await loadBilling()
+    const fresh = read > shownRead.current
+    if (fresh) shownRead.current = read
+    return { result, fresh }
+  }, [])
+
+  const refresh = useCallback(async () => {
+    const { result, fresh } = await loadLatest()
+    if (!fresh) return
     if (!result) showErrorToast("Failed to load your plan")
     setData(result)
     setLoading(false)
-  }, [])
+  }, [loadLatest])
 
   useEffect(() => {
     let cancelled = false
-    void loadBilling().then((result) => {
-      if (cancelled) return
+    void loadLatest().then(({ result, fresh }) => {
+      if (cancelled || !fresh) return
       if (!result) showErrorToast("Failed to load your plan")
       setData(result)
       setLoading(false)
@@ -89,7 +104,7 @@ function BillingContent() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [loadLatest])
 
   // Stripe sends the browser back here; the plan itself changes when Stripe's
   // webhook arrives, which can lag the redirect, so keep re-reading until the
@@ -107,11 +122,13 @@ function BillingContent() {
     let timer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
       attempts += 1
-      const result = await loadBilling()
+      const { result, fresh } = await loadLatest()
       if (cancelled) return
       if (result) {
-        setData(result)
-        setLoading(false)
+        if (fresh) {
+          setData(result)
+          setLoading(false)
+        }
         // A subscription id alone isn't enough: an incomplete one arrives
         // before the payment settles and the paid plan is applied.
         if (paidPlanActive(result.overview)) return
@@ -127,7 +144,7 @@ function BillingContent() {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [checkout])
+  }, [checkout, loadLatest])
 
   // A plan picked on the public pricing page before signing up.
   const picked = chosenPlanId(searchParams.get("plan"))

@@ -543,6 +543,18 @@ async def change_subscription_tier(
 				status_code=status.HTTP_402_PAYMENT_REQUIRED,
 				detail="Your subscription has an unpaid invoice. Settle it before changing plans.",
 			)
+		if _latest_invoice_voided(stripe_sub):
+			# Voiding a past-due invoice (ending an unpaid subscription whose
+			# cancel then failed) can turn it "active" with nothing paid; a
+			# downgrade from that plan would grant a paid one for nothing, and
+			# keeping it would undo its scheduled end.
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=(
+					"This subscription was never paid. End it from the plan page, "
+					"then choose a plan to start a new one."
+				),
+			)
 		item = stripe_sub["items"]["data"][0]
 		item_id = item["id"]
 		# Stripe's current plan, not our record, which lags it until the
@@ -660,8 +672,21 @@ def _void_or_refuse_if_paid(invoice_id: str) -> None:
 				status_code=status.HTTP_409_CONFLICT,
 				detail=_PAID_SINCE_LOADED,
 			)
+		if current.get("status") == "draft":
+			_hold_draft_invoice(invoice_id)
+			return
 		if current.get("status") != "void":
 			raise
+
+
+def _hold_draft_invoice(invoice_id: str) -> None:
+	"""Keep a draft invoice from finalizing and being charged.
+
+	Stripe voids only finalized invoices, and a subscription's draft can't be
+	deleted, so turning off its automatic advance is what stops it from being
+	finalized and collected while the subscription is cancelled.
+	"""
+	_stripe_module.Invoice.modify(invoice_id, auto_advance=False)  # type: ignore[union-attr]
 
 
 def _void_leftover_invoices(subscription_id: str, user_id: UUID) -> None:
@@ -802,7 +827,9 @@ async def cancel_subscription(
 				# are voided after the cancel, so no failure here can leave them
 				# void on a subscription that stays in place.
 				latest_id, latest_status = _latest_invoice_of(stripe_sub)
-				if latest_id and latest_status not in ("void", "paid"):
+				if latest_id and latest_status == "draft":
+					_hold_draft_invoice(latest_id)
+				elif latest_id and latest_status not in ("void", "paid"):
 					_void_or_refuse_if_paid(latest_id)
 			if at_period_end:
 				_stripe_module.Subscription.modify(  # type: ignore[union-attr]

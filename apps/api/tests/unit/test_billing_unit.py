@@ -448,6 +448,7 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 			list=MagicMock(return_value={"data": []}),
 			void_invoice=MagicMock(),
 			retrieve=MagicMock(return_value={"status": "void"}),
+			modify=MagicMock(),
 		),
 	)
 	monkeypatch.setattr(bs, "_STRIPE_AVAILABLE", True)
@@ -1053,6 +1054,65 @@ class TestChangeSubscriptionTier:
 
 		assert sub.auto_renew is True
 		assert sub.tier == "pro"
+
+
+class TestPr748RoundTwelveGuards:
+	"""Third-party review, round 12 (PR #748)."""
+
+	@pytest.mark.parametrize("tier", ["creator", "pro"])
+	@pytest.mark.asyncio
+	async def test_no_plan_change_on_a_subscription_made_active_by_a_void(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, tier: str
+	) -> None:
+		# Ending an unpaid Pro voided its invoice (Stripe now says "active"), then the cancel failed.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r12", "sub_r12", "free")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"latest_invoice": "in_voided",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, tier, keep_only=tier == "pro")
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_a_draft_latest_invoice_is_held_not_voided(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r12b", "sub_r12b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "unpaid",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Invoice.modify.assert_called_once_with("in_draft", auto_advance=False)
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_r12b")
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_a_draft_found_when_its_void_is_refused_is_held(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# Only the invoice's id was given, so its draft status shows up when the void fails.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r12c", "sub_r12c")
+		bs._stripe_module.Subscription.retrieve.return_value = {"status": "unpaid", "latest_invoice": "in_draft"}
+		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("draft")
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "draft"}
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Invoice.modify.assert_called_once_with("in_draft", auto_advance=False)
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_r12c")
+		assert sub.status == "canceled"
 
 
 class TestRoundTenGuards:

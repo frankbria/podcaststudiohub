@@ -43,9 +43,14 @@ async function loadBilling(): Promise<{ overview: BillingOverview; catalog: Plan
   }
 }
 
+// The API sends UTC timestamps, sometimes without an offset; a bare one would
+// otherwise be read as the browser's local time and can land on the wrong day.
+const HAS_OFFSET = /(Z|[+-]\d{2}:?\d{2})$/i
+
 function formatDate(iso: string | null): string | null {
   if (!iso) return null
-  return new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
+  const instant = new Date(HAS_OFFSET.test(iso) || !iso.includes("T") ? iso : `${iso}Z`)
+  return instant.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
 }
 
 function actionLabel(action: PlanAction, plan: Plan): string {

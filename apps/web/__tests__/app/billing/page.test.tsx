@@ -271,6 +271,18 @@ describe('BillingPage', () => {
     )
   })
 
+  it('reads a renewal time without an offset as UTC', async () => {
+    // jest.config.js runs the tests in California's zone.
+    const plan = overview('pro', 'sub_1')
+    // 1 AM UTC on the 2nd is still the 1st in California.
+    plan.subscription.renewal_date = '2026-12-02T01:00:00'
+    mockApi([plan])
+
+    render(<BillingPage />)
+
+    expect(await screen.findByText(/renewing on December 1, 2026/)).toBeInTheDocument()
+  })
+
   it('points out the plan picked before signing up', async () => {
     mockSearch = 'plan=creator'
     mockApi([overview('free', null)])

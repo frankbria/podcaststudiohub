@@ -91,8 +91,9 @@ Plans are metered in minutes of finished audio. The numbers below are defined on
 - Minutes reset on the 1st of each month and do not roll over; generation stops at the limit.
 - Paid plans are bought through Stripe Checkout and charged at the Stripe Price ids in
   `STRIPE_PRICE_CREATOR_MONTHLY` and `STRIPE_PRICE_PRO_MONTHLY`. Billing also needs `STRIPE_SECRET_KEY`,
-  `STRIPE_WEBHOOK_SECRET` and a webhook endpoint for `customer.subscription.*` events at
-  `/billing/webhooks/stripe`.
+  `STRIPE_WEBHOOK_SECRET` and a Stripe webhook endpoint for `customer.subscription.*` events. The API
+  serves it at `/billing/webhooks/stripe`; behind the bundled nginx config (`deployment/nginx/`), which
+  sends `/api/*` to the API, register `https://<your-host>/api/billing/webhooks/stripe` in Stripe.
 
 ## Getting Started
 

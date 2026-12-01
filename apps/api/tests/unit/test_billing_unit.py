@@ -1028,6 +1028,10 @@ class TestChangeSubscriptionTier:
 		# The plan page's "Keep Pro" button relies on this (PR #748).
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_keep", "sub_keep", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
 		await bs.change_subscription_tier(test_db, user_id, tenant_id, "free")
 		bs._stripe_module.Subscription.modify.reset_mock()
 
@@ -1043,12 +1047,15 @@ class TestChangeSubscriptionTier:
 	async def test_keeping_a_plan_does_not_need_its_purchase_price(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
-		# The Pro Price was archived or unset after the subscriber scheduled the switch.
-		from src.config import settings
+		# The Pro Price was archived after the subscriber scheduled the switch.
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_keep2", "sub_keep2", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
 		await bs.change_subscription_tier(test_db, user_id, tenant_id, "free")
-		monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", None, raising=False)
+		bs._stripe_module.Price.retrieve.side_effect = lambda price_id: {**_catalog_price(price_id), "active": False}
 
 		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
 
@@ -1089,6 +1096,7 @@ class TestPr748RoundTwelveGuards:
 			"status": "unpaid",
 			"latest_invoice": {"id": "in_draft", "status": "draft"},
 		}
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_draft", "status": "draft"}
 
 		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
@@ -1107,12 +1115,91 @@ class TestPr748RoundTwelveGuards:
 		bs._stripe_module.Subscription.retrieve.return_value = {"status": "unpaid", "latest_invoice": "in_draft"}
 		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("draft")
 		bs._stripe_module.Invoice.retrieve.return_value = {"status": "draft"}
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_draft", "status": "draft"}
 
 		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
 		bs._stripe_module.Invoice.modify.assert_called_once_with("in_draft", auto_advance=False)
 		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_r12c")
 		assert sub.status == "canceled"
+
+
+class TestPr748RoundThirteenGuards:
+	"""Third-party review, round 13 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_draft_paid_before_it_was_held_keeps_the_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r13", "sub_r13")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "unpaid",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+		# Stripe finalized and collected it between the read and the update.
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_draft", "status": "paid"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_a_draft_finalized_before_it_was_held_is_voided(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r13b", "sub_r13b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "unpaid",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_draft", "status": "open"}
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_draft")
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_r13b")
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_keep_refuses_a_price_the_catalog_does_not_know(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# Our record says Creator; Stripe bills a Price we don't map.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r13c", "sub_r13c", "creator")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_unknown"}}]},
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator", keep_only=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_a_failed_invoice_read_during_a_plan_change_is_a_503(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r13d", "sub_r13d", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"latest_invoice": "in_bare",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+		bs._stripe_module.Invoice.retrieve.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.modify.assert_not_called()
 
 
 class TestRoundTenGuards:

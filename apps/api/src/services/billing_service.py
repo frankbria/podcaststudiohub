@@ -533,9 +533,17 @@ async def change_subscription_tier(
 		_set_cancel_at_period_end(sub.stripe_subscription_id, True)
 		sub.auto_renew = False
 	else:
-		stripe_sub = _as_dict(
-			_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
-		)
+		try:
+			stripe_sub = _as_dict(
+				_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
+			)
+			latest_voided = _latest_invoice_voided(stripe_sub)
+		except _stripe_error_class() as exc:
+			logger.warning("Reading subscription for user %s failed in Stripe: %s", user_id, exc)
+			raise HTTPException(
+				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+				detail=_BILLING_UNREACHABLE,
+			) from exc
 		if stripe_sub.get("status", "active") not in _PLAN_GRANTING_STATUSES:
 			# Unpaid or ended in Stripe: a change would carry no immediate charge
 			# on the same-price path, so it must not restore a paid plan.
@@ -543,7 +551,7 @@ async def change_subscription_tier(
 				status_code=status.HTTP_402_PAYMENT_REQUIRED,
 				detail="Your subscription has an unpaid invoice. Settle it before changing plans.",
 			)
-		if _latest_invoice_voided(stripe_sub):
+		if latest_voided:
 			# Voiding a past-due invoice (ending an unpaid subscription whose
 			# cancel then failed) can turn it "active" with nothing paid; a
 			# downgrade from that plan would grant a paid one for nothing, and
@@ -560,11 +568,23 @@ async def change_subscription_tier(
 		# Stripe's current plan, not our record, which lags it until the
 		# webhook lands: a change it already made must not turn an upgrade
 		# into an unpaid "downgrade".
-		current_tier = tier_for_price_id((item.get("price") or {}).get("id")) or sub.tier
-		if new_tier == getattr(current_tier, "value", current_tier):
+		billed_tier = tier_for_price_id((item.get("price") or {}).get("id"))
+		current_tier = billed_tier or sub.tier
+		if keep_only and billed_tier is None:
+			# The subscription is on a Price this catalog doesn't know, so which
+			# plan would be kept can't be told from our (possibly stale) record.
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=(
+					"Your subscription is on a price this page doesn't recognize, so nothing was "
+					"changed. Contact support to keep it."
+				),
+			)
+		if billed_tier is not None and new_tier == billed_tier:
 			# Keeping the plan already billed (undoing a scheduled switch to
 			# Free) only clears the cancellation: the subscription keeps its
 			# own Price, so the plan's current purchase Price doesn't matter.
+			# Only a Price this catalog maps counts: our record can be stale.
 			_set_cancel_at_period_end(sub.stripe_subscription_id, False)
 			sub.auto_renew = True
 			sub.updated_at = utcnow()
@@ -684,9 +704,37 @@ def _hold_draft_invoice(invoice_id: str) -> None:
 
 	Stripe voids only finalized invoices, and a subscription's draft can't be
 	deleted, so turning off its automatic advance is what stops it from being
-	finalized and collected while the subscription is cancelled.
+	finalized and collected while the subscription is cancelled. The draft may
+	have been finalized meanwhile: Stripe still takes the update then, so the
+	status it returns decides. A paid invoice refuses with 409, and an open one
+	is voided like any other.
 	"""
-	_stripe_module.Invoice.modify(invoice_id, auto_advance=False)  # type: ignore[union-attr]
+	held = _as_dict(
+		_stripe_module.Invoice.modify(invoice_id, auto_advance=False)  # type: ignore[union-attr]
+	)
+	held_status = held.get("status")
+	if held_status == "paid":
+		raise HTTPException(
+			status_code=status.HTTP_409_CONFLICT,
+			detail=_PAID_SINCE_LOADED,
+		)
+	if held_status == "open":
+		_void_or_refuse_if_paid(invoice_id)
+	elif held_status not in ("draft", "void"):
+		# Unknown or missing: read it rather than cancel on a guess.
+		current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]
+		if current.get("status") == "paid":
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=_PAID_SINCE_LOADED,
+			)
+		if current.get("status") == "open":
+			_void_or_refuse_if_paid(invoice_id)
+		elif current.get("status") not in ("draft", "void"):
+			raise HTTPException(
+				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+				detail=_BILLING_UNREACHABLE,
+			)
 
 
 def _void_leftover_invoices(subscription_id: str, user_id: UUID) -> None:

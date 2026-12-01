@@ -67,7 +67,6 @@ class Settings(BaseSettings):
 
     # API Keys - TTS Providers
     ELEVENLABS_API_KEY: Optional[str] = None
-    GOOGLE_CLOUD_CREDENTIALS: Optional[str] = None
 
     # AWS S3
     AWS_ACCESS_KEY_ID: Optional[str] = None
@@ -205,19 +204,9 @@ class Settings(BaseSettings):
     # because every test fakes the SDK boundary.
     #   - gpt-4o-mini-tts is OpenAI's current TTS model and the only one that
     #     honours `instructions`; podcastfy used the legacy tts-1-hd.
-    #   - gemini-2.5-flash-tts is GA multi-speaker Gemini-TTS. podcastfy pinned
-    #     en-US-Studio-MultiSpeaker and *enforced* it in validate_parameters;
-    #     that Studio voice is now restricted.
     #   - eleven_v3 is the only ElevenLabs model family supporting
     #     Text-to-Dialogue and audio tags.
     ENGINE_OPENAI_TTS_MODEL: str = "gpt-4o-mini-tts"
-    ENGINE_GEMINI_TTS_MODEL: str = "gemini-2.5-flash-tts"
-    # Google is the one provider whose stored config need not carry voices:
-    # GEMINI_REQUIRED_KEYS in src/schemas/tts_configuration.py is only
-    # {model, language_code}, so a perfectly valid row has none. These are the
-    # fallback prebuilt Gemini-TTS speakers for that case.
-    ENGINE_GEMINI_HOST_VOICE: str = "Kore"
-    ENGINE_GEMINI_GUEST_VOICE: str = "Charon"
     ENGINE_ELEVENLABS_MODEL: str = "eleven_v3"
     ENGINE_ELEVENLABS_OUTPUT_FORMAT: str = "mp3_44100_128"
     # Characters per Text-to-Dialogue request, summed across every input.
@@ -225,11 +214,6 @@ class Settings(BaseSettings):
     # text-to-speech on the same model -- exceeding it returns a validation
     # error or truncates a streaming response part-way.
     ENGINE_ELEVENLABS_CHAR_LIMIT: int = 2000
-    # Bytes of MultiSpeakerMarkup per synthesize_speech request. Google
-    # documents the markup field at 4,000 bytes (and markup + prompt combined
-    # at 8,000), so this is the stricter of the documented figures. Bytes, not
-    # characters: for a non-ASCII script the two differ several times over.
-    ENGINE_GEMINI_MARKUP_BYTE_LIMIT: int = 4000
     # Concurrent per-turn synthesis requests. Bounded because providers
     # rate-limit and because Celery runs prefork, so this multiplies by the
     # worker count.

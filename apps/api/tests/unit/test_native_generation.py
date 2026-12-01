@@ -159,16 +159,6 @@ def test_native_path_runs_the_engine_end_to_end(harness):
     assert result["transcript_path"] == TRANSCRIPT_KEY
 
 
-def test_the_stored_gemini_multi_name_reaches_the_engine_unrenamed(harness):
-    """The provider name is the stored one, underscore and all."""
-    harness.tts_provider = "gemini_multi"
-    harness.tts_config = {"model": "gemini-2.5-flash-tts", "language_code": "en-US"}
-
-    harness.run(text_content="Notes.")
-
-    assert harness.synthesise.call_args.args[0] == "gemini_multi"
-
-
 def test_a_broken_voice_config_fails_before_any_paid_call(harness):
     """Resolving the voices first means a misconfigured episode costs nothing."""
     harness.tts_config = {"model": "x"}
@@ -218,10 +208,6 @@ def test_script_progress_is_reported_between_33_and_66(harness):
     # A real mid-script value, not just the fixed 33/66 markers podcastfy gave.
     assert any(33 < p < 66 for p in transcript) and 66 in transcript
     assert all(33 <= p <= 66 for p in transcript)
-
-
-
-
 
 
 def test_the_transcript_is_recorded_on_the_row_before_finalize(harness):

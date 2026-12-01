@@ -65,9 +65,10 @@ The live generation path (epic #538): `generate_podcast_task` calls it directly.
   versioned here; nothing is fetched at runtime. Long-form chunks carry a rolling summary, not the
   whole prior transcript. Fast provider failures (429/5xx/dropped connections) are retried in place
   so a blip does not discard paid chunks; timeouts are not (#574).
-- **Voice** (#542): `src/engine/tts/` has five backends (`openai`, `elevenlabs` with Eleven v3
-  Text-to-Dialogue, `gemini`, `gemini_multi`, `edge`) behind one `TTSBackend`; every temp file goes
-  under a caller-supplied `workdir`, and there are no module-global API keys.
+- **Voice** (#542): `src/engine/tts/` has three backends (`openai`, `elevenlabs` with Eleven v3
+  Text-to-Dialogue, `edge`) behind one `TTSBackend`; every temp file goes under a caller-supplied
+  `workdir`, and there are no module-global API keys. The Google pair (`gemini`, `gemini_multi`)
+  was removed with migration 022; Gemini still writes scripts.
 - **Task** (#543): reads the episode's **stored** TTS provider and raw config from the row (episode,
   else project default, else openai echo/shimmer), checks the voices before any paid call, fetches
   pending URL sources through the SSRF-guarded `ContentExtractionService.fetch_url_text` (YouTube
@@ -127,8 +128,8 @@ Backend-only workflow uses `uv` (`cd apps/api && uv sync && uv run pytest`). Aud
 - **`apps/api/.env.example`** — backend env (DATABASE_URL, REDIS_URL, JWT_SECRET_KEY, `JWT_ALGORITHM=HS256`,
   ENCRYPTION_KEY, provider API keys). Copy to `apps/api/.env`.
 - **Root `.env.example`** — full-stack reference (Postgres/Redis/NextAuth/Celery) for whole-stack setups.
-- API keys: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, `GOOGLE_CLOUD_CREDENTIALS` as needed
-  by the chosen LLM/TTS providers.
+- API keys: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY` as needed by the chosen
+  LLM/TTS providers.
 
 ## Code Style
 

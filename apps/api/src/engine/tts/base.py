@@ -26,21 +26,15 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# The five values `tts_configurations.provider` is constrained to by
+# The values `tts_configurations.provider` is constrained to by
 # `src/schemas/tts_configuration.py`. Kept in sync deliberately rather than
 # imported, so a schema change has to be a conscious decision here too.
-PROVIDERS = ("openai", "elevenlabs", "gemini", "gemini_multi", "edge")
+PROVIDERS = ("openai", "elevenlabs", "edge")
 
 # The two spellings the stored config uses for the same thing: plain names for
 # OpenAI/Edge, opaque ids for ElevenLabs.
 _VOICE_KEYS = (("voice_1", "voice_2"), ("voice_1_id", "voice_2_id"))
-_NAMED_KEYS = frozenset(
-    {"voice_1", "voice_2", "voice_1_id", "voice_2_id", "model", "language_code"}
-)
-
-# The providers whose stored config is valid without voices -- see
-# GEMINI_REQUIRED_KEYS in src/schemas/tts_configuration.py.
-_VOICE_OPTIONAL_PROVIDERS = frozenset({"gemini", "gemini_multi"})
+_NAMED_KEYS = frozenset({"voice_1", "voice_2", "voice_1_id", "voice_2_id", "model"})
 
 
 class TTSError(EngineError):
@@ -69,9 +63,9 @@ class VoiceConfig(BaseModel):
 
     ``tts_configurations.config`` is a flat per-provider dict validated at write
     time by ``src/schemas/tts_configuration.py`` — ``voice_1``/``voice_2`` for
-    OpenAI and Edge, ``voice_1_id``/``voice_2_id`` for ElevenLabs, ``model`` plus
-    ``language_code`` for the Google pair. This normalises those spellings once
-    so no backend has to guess which key its provider used.
+    OpenAI and Edge, ``voice_1_id``/``voice_2_id`` for ElevenLabs. This
+    normalises those spellings once so no backend has to guess which key its
+    provider used.
 
     Note what is *not* here: the previous engine's nested
     ``text_to_speech.<provider>.default_voices.{question,answer}`` shape. Since
@@ -84,35 +78,19 @@ class VoiceConfig(BaseModel):
     host_voice: str
     guest_voice: str
     model: Optional[str] = None
-    language_code: str = "en-US"
     # Provider-specific extras kept verbatim: speed (openai), stability and
     # similarity_boost (elevenlabs), rate and volume (edge).
     options: Dict[str, Any] = Field(default_factory=dict)
-    # True when the voices below came from the Gemini-TTS fallback rather than
-    # the stored row. The single-speaker Google backend needs to know: those
-    # fallback speakers only exist on a Gemini-TTS model, so defaulting the
-    # voice obliges it to default the model too.
-    used_default_voices: bool = False
 
     @classmethod
-    def from_tts_config(
-        cls, config: Optional[Dict[str, Any]], provider: Optional[str] = None
-    ) -> "VoiceConfig":
+    def from_tts_config(cls, config: Optional[Dict[str, Any]]) -> "VoiceConfig":
         """Build from the raw ``tts_configurations.config`` JSONB.
 
         Accepts either voice-key spelling. Raises ``TTSError`` rather than a
         Pydantic error when a voice is missing, because the caller is a Celery
         task that needs to tell "this episode is misconfigured" apart from "this
-        code is wrong".
-
-        ``provider`` decides whether a missing voice is an error at all. The
-        Google providers are the exception: ``GEMINI_REQUIRED_KEYS`` in
-        ``src/schemas/tts_configuration.py`` is only ``{model, language_code}``,
-        so a stored row that passed validation legitimately carries no voices
-        and every existing Gemini episode would otherwise fail at the #543
-        cut-over. Those fall back to the configured prebuilt speakers; the other
-        three providers require voices at write time, so a missing one there is
-        a genuinely broken row.
+        code is wrong". Every provider requires both voices at write time, so a
+        missing one is a genuinely broken row.
         """
         raw = {k: v for k, v in (config or {}).items() if v is not None}
 
@@ -121,14 +99,6 @@ class VoiceConfig(BaseModel):
             if raw.get(host_key) or raw.get(guest_key):
                 host, guest = raw.get(host_key), raw.get(guest_key)
                 break
-
-        defaulted = False
-        if (not host or not guest) and provider in _VOICE_OPTIONAL_PROVIDERS:
-            from src.config import settings
-
-            host = host or settings.ENGINE_GEMINI_HOST_VOICE
-            guest = guest or settings.ENGINE_GEMINI_GUEST_VOICE
-            defaulted = True
 
         if not host or not guest:
             raise TTSError(
@@ -142,13 +112,7 @@ class VoiceConfig(BaseModel):
                 host_voice=host,
                 guest_voice=guest,
                 model=raw.get("model"),
-                # `or` not `get(..., default)`: write validation checks key
-            # presence only, so a present-but-empty value stores cleanly and
-            # would be sent verbatim. Every neighbouring field already
-            # treats present-empty as absent.
-            language_code=raw.get("language_code") or "en-US",
                 options={k: v for k, v in raw.items() if k not in _NAMED_KEYS},
-                used_default_voices=defaulted,
             )
         except ValidationError as exc:
             # Write-time validation only checks that the keys are present, not
@@ -184,8 +148,8 @@ def with_retries(call: Callable[[], T]) -> T:
     Retry ownership (#620), the same as the script layer's (#574): the engine
     is the only thing that retries a provider request. Every backend turns its
     SDK's own retries off (OpenAI ``max_retries=0``, ElevenLabs
-    ``request_options={"max_retries": 0}``; Google's ``synthesize_speech`` has
-    no default retry; edge-tts has none), so retries never stack. A retryable
+    ``request_options={"max_retries": 0}``; edge-tts has none), so retries
+    never stack. A retryable
     failure gets two more tries after about 2s and 8s, so one rate-limited turn does
     not throw away the turns already paid for. Anything else, timeouts
     included, fails the synthesis, and the Celery task retry takes over,
@@ -231,11 +195,9 @@ def batch_turns(
 ) -> List[List[tuple]]:
     """Group consecutive turns into requests that stay under ``limit``.
 
-    Shared by every backend that sends more than one turn per request, because
-    every such provider caps the request. ``size`` is how that provider counts:
-    ElevenLabs bills Text-to-Dialogue by characters, Google measures its
-    multi-speaker markup in bytes, and for non-ASCII scripts those differ by
-    several times over.
+    For any backend that sends more than one turn per request, because every
+    such provider caps the request. ``size`` is how that provider counts;
+    ElevenLabs bills Text-to-Dialogue by characters, the default.
 
     Batching consecutive turns rather than one per request is the point: these
     providers only produce conversational timing across the turns they see
@@ -259,7 +221,3 @@ def batch_turns(
         batches.append(current)
     return batches
 
-
-def utf8_size(text: str) -> int:
-    """Byte length — what Google measures its markup in, unlike characters."""
-    return len(text.encode("utf-8"))

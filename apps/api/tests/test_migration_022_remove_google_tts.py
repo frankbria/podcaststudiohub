@@ -91,11 +91,29 @@ def test_google_rows_move_to_the_fallback_voice_and_keep_their_identity(connecti
     for name in ("single", "multi"):
         row = _row(connection, ids[name])
         assert row.name == name
-        assert row.provider == "openai"
-        assert row.config == {"model": "gpt-4o-mini-tts", "voice_1": "echo", "voice_2": "shimmer"}
+        assert row.provider == "edge"
+        assert row.config == {"voice_1": "en-US-GuyNeural", "voice_2": "en-US-JennyNeural"}
     assert _row(connection, ids["single"]).is_default
     eleven = _row(connection, ids["eleven"])
     assert (eleven.provider, eleven.config["voice_1_id"]) == ("elevenlabs", "a")
+
+
+def test_offline_sql_carries_the_fallback_config():
+    """`alembic upgrade --sql` renders without binding parameters, so a bound
+    value would come out as NULL and the NOT NULL config column would refuse
+    it when the script is applied."""
+    import io
+
+    buffer = io.StringIO()
+    context = MigrationContext.configure(
+        dialect_name="postgresql", opts={"as_sql": True, "output_buffer": buffer}
+    )
+    with Operations.context(context):
+        _migration().upgrade()
+
+    sql = buffer.getvalue()
+    assert "SET provider = 'edge', config = '{\"voice_1\": \"en-US-GuyNeural\"" in sql
+    assert "NULL" not in sql
 
 
 def test_the_narrowed_constraint_refuses_a_google_provider(connection):
@@ -117,5 +135,5 @@ def test_a_rerun_changes_nothing(connection):
 
     _run(connection, "upgrade")
 
-    assert _row(connection, ids["multi"]).provider == "openai"
+    assert _row(connection, ids["multi"]).provider == "edge"
     assert _row(connection, ids["eleven"]).provider == "elevenlabs"

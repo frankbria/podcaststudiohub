@@ -62,7 +62,7 @@ podcaststudiohub/
 ### Core Podcast Generation
 - Transform content (websites, PDFs, plain text) into engaging audio conversations
 - Support for 100+ LLM models via LiteLLM (OpenAI, Anthropic, Google Gemini)
-- Multiple TTS providers (OpenAI, ElevenLabs, Google, Edge TTS)
+- Multiple TTS providers (OpenAI, ElevenLabs, Edge TTS)
 - Short-form (2-5 min) and long-form (30+ min) podcasts
 - Multi-language support
 

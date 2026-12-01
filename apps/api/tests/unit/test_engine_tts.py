@@ -21,7 +21,7 @@ from src.config import settings
 from src.engine.models import Script
 from src.engine.tts import PROVIDERS, TTSError, VoiceConfig, get_backend, synthesise
 from src.engine.tts.base import TTSProviderError, turns_for_synthesis
-from src.engine.tts.base import batch_turns, utf8_size
+from src.engine.tts.base import batch_turns
 
 SCRIPT = Script(
     title="What Retrieval-Augmented Generation Actually Fixes",
@@ -36,8 +36,6 @@ SCRIPT = Script(
 
 OPENAI_CONFIG = {"model": "gpt-4o-mini-tts", "voice_1": "alloy", "voice_2": "echo"}
 ELEVEN_CONFIG = {"model": "eleven_v3", "voice_1_id": "voiceA", "voice_2_id": "voiceB"}
-GEMINI_CONFIG = {"model": "gemini-2.5-flash-tts", "language_code": "en-US",
-                 "voice_1": "Kore", "voice_2": "Charon"}
 EDGE_CONFIG = {"voice_1": "en-US-AriaNeural", "voice_2": "en-US-GuyNeural"}
 
 MP3 = b"ID3fake-mp3-bytes"
@@ -77,11 +75,9 @@ def _fake_pydub():
 
 @pytest.fixture(autouse=True)
 def _keys():
-    # GOOGLE_CLOUD_CREDENTIALS too: a dev .env copied from .env.example holds a
-    # placeholder path, and _client() would try to read it before any fake.
     with patch.object(settings, "OPENAI_API_KEY", "test-openai"), patch.object(
         settings, "ELEVENLABS_API_KEY", "test-eleven"
-    ), patch.object(settings, "GOOGLE_CLOUD_CREDENTIALS", None):
+    ):
         yield
 
 
@@ -123,7 +119,7 @@ def test_voice_config_rejects_a_config_missing_a_speaker(config):
     """A half-configured episode must fail as configuration, not as a
     Pydantic error the Celery task cannot classify."""
     with pytest.raises(TTSError, match="missing a voice"):
-        VoiceConfig.from_tts_config(config, "openai")
+        VoiceConfig.from_tts_config(config)
 
 
 def test_empty_turns_are_never_sent_to_a_provider():
@@ -146,18 +142,10 @@ def test_empty_turns_are_never_sent_to_a_provider():
 # --------------------------------------------------------------------------
 
 def test_every_stored_provider_value_resolves_to_a_backend():
-    """These five strings are what the schema constrains the column to; a
+    """These strings are what the schema constrains the column to; a
     provider that does not resolve is an episode that cannot generate."""
     for provider in PROVIDERS:
         assert hasattr(get_backend(provider), "synthesise")
-
-
-def test_gemini_multi_keeps_its_underscore():
-    """podcastfy registered it as 'geminimulti', which is the only reason the
-    rename shim in routers/generation.py exists. Nothing here needs it."""
-    from src.engine.tts.gemini import GeminiMultiTTS
-
-    assert isinstance(get_backend("gemini_multi"), GeminiMultiTTS)
 
 
 def test_unknown_provider_raises():
@@ -419,111 +407,6 @@ def test_audio_tags_reach_the_provider_untouched(workdir):
 
 
 # --------------------------------------------------------------------------
-# Google backends
-# --------------------------------------------------------------------------
-
-def _serialized_markup_bytes(call) -> int:
-    """The markup's real serialized size — what Google's limit applies to.
-
-    Summing `len(turn.text)` measures the wrong thing: each turn also carries a
-    speaker alias and its protobuf framing. Asserting on the text alone is the
-    same mistake the production code made, so the test would have passed while
-    the request went over the cap.
-    """
-    markup = call.kwargs["input"].multi_speaker_markup
-    return type(markup).pb(markup).ByteSize()
-
-
-def fake_google_client(count: int = 8):
-    client = MagicMock()
-    client.synthesize_speech.side_effect = [
-        MagicMock(audio_content=MP3) for _ in range(count)
-    ]
-    return client
-
-
-def test_gemini_multi_sends_one_request_with_speaker_aliases(workdir):
-    """Gemini-TTS declares speakers up front as aliases and has the markup
-    reference them — podcastfy tagged turns with bare voice letters R and S on
-    a Studio model it hard-enforced and that is now restricted."""
-    client = fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", SCRIPT, GEMINI_CONFIG, workdir)
-
-    # One request because this script is small. A long one must split -- see
-    # test_gemini_multi_splits_a_script_past_the_markup_byte_limit.
-    assert client.synthesize_speech.call_count == 1
-    kwargs = client.synthesize_speech.call_args.kwargs
-    voice = kwargs["voice"]
-    assert voice.model_name == "gemini-2.5-flash-tts"
-    aliases = [c.speaker_alias for c in voice.multi_speaker_voice_config.speaker_voice_configs]
-    ids = [c.speaker_id for c in voice.multi_speaker_voice_config.speaker_voice_configs]
-    assert aliases == ["Host", "Guest"]
-    assert ids == ["Kore", "Charon"]
-    # Every turn is carried in the markup, in order.
-    assert [t.text for t in kwargs["input"].multi_speaker_markup.turns] == [
-        turn.text for turn in SCRIPT.turns
-    ]
-
-
-def test_gemini_multi_markup_speakers_match_the_declared_aliases(workdir):
-    """A turn tagged with an alias that was never declared renders silently in
-    the wrong voice."""
-    client = fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", SCRIPT, GEMINI_CONFIG, workdir)
-
-    kwargs = client.synthesize_speech.call_args.kwargs
-    declared = {
-        c.speaker_alias
-        for c in kwargs["voice"].multi_speaker_voice_config.speaker_voice_configs
-    }
-    used = {t.speaker for t in kwargs["input"].multi_speaker_markup.turns}
-    assert used <= declared
-    assert used == {"Host", "Guest"}
-
-
-def test_gemini_single_speaker_synthesises_per_turn(workdir):
-    client = fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini", SCRIPT, GEMINI_CONFIG, workdir)
-
-    assert client.synthesize_speech.call_count == len(SCRIPT.turns)
-    # Turns render on a thread pool, so the calls can land in any order; match
-    # each call to its turn by text rather than by position.
-    voice_by_text = {
-        c.kwargs["input"].text: c.kwargs["voice"].name
-        for c in client.synthesize_speech.call_args_list
-    }
-    assert voice_by_text == {
-        turn.text: {"host": "Kore", "guest": "Charon"}[turn.speaker]
-        for turn in SCRIPT.turns
-    }
-
-
-def test_google_api_error_becomes_a_provider_error(workdir):
-    from google.api_core import exceptions as google_exceptions
-
-    client = MagicMock()
-    client.synthesize_speech.side_effect = google_exceptions.ServiceUnavailable("down")
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        with pytest.raises(TTSProviderError, match="Gemini"):
-            synthesise("gemini_multi", SCRIPT, GEMINI_CONFIG, workdir)
-
-
-# --------------------------------------------------------------------------
 # Edge backend
 # --------------------------------------------------------------------------
 
@@ -721,28 +604,6 @@ def test_elevenlabs_does_not_retry_a_timeout_or_a_rejection(workdir, failure):
     assert client.text_to_dialogue.convert.call_count == 1
 
 
-def test_google_retries_an_unavailable_service_but_not_a_deadline(workdir):
-    from google.api_core import exceptions as google_exceptions
-
-    flaky = fake_google_client()
-    flaky.synthesize_speech.side_effect = [
-        google_exceptions.ServiceUnavailable("down"),
-        MagicMock(audio_content=MP3),
-    ]
-    slow = fake_google_client()
-    slow.synthesize_speech.side_effect = google_exceptions.DeadlineExceeded("slow")
-
-    for client in (flaky, slow):
-        with patch("src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client):
-            try:
-                synthesise("gemini_multi", SCRIPT, GEMINI_CONFIG, workdir)
-            except TTSProviderError:
-                pass
-
-    assert flaky.synthesize_speech.call_count == 2
-    assert slow.synthesize_speech.call_count == 1
-
-
 def test_edge_failures_are_not_retried_in_place(workdir):
     """Edge is free: a task retry costs nothing, so the engine does not wait."""
     calls = []
@@ -818,8 +679,6 @@ EMPTY_SCRIPT = Script(
     [
         ("openai", OPENAI_CONFIG),
         ("elevenlabs", ELEVEN_CONFIG),
-        ("gemini", GEMINI_CONFIG),
-        ("gemini_multi", GEMINI_CONFIG),
         ("edge", EDGE_CONFIG),
     ],
 )
@@ -844,19 +703,6 @@ def test_serial_path_is_used_when_concurrency_is_one(workdir):
 
     pool.assert_not_called()
     assert client.audio.speech.create.call_count == len(SCRIPT.turns)
-
-
-def test_gemini_single_speaker_error_becomes_a_provider_error(workdir):
-    from google.api_core import exceptions as google_exceptions
-
-    client = MagicMock()
-    client.synthesize_speech.side_effect = google_exceptions.DeadlineExceeded("slow")
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        with pytest.raises(TTSProviderError, match="Gemini TTS call failed"):
-            synthesise("gemini", SCRIPT, GEMINI_CONFIG, workdir)
 
 
 def test_elevenlabs_accepts_bytes_as_well_as_a_chunk_iterator(workdir):
@@ -912,60 +758,9 @@ def test_edge_passes_rate_and_volume_through_to_the_client(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# Google configs legitimately carry no voices
-# --------------------------------------------------------------------------
-
-# Exactly what GEMINI_REQUIRED_KEYS permits: model + language_code, no voices.
-STORED_GEMINI_CONFIG = {"model": "gemini-2.5-flash-tts", "language_code": "en-US"}
-
-
-@pytest.mark.parametrize("provider", ["gemini", "gemini_multi"])
-def test_a_stored_google_config_without_voices_is_accepted(provider):
-    """`GEMINI_REQUIRED_KEYS` is only {model, language_code}, so a row that
-    passed write-time validation legitimately has no voices. Rejecting it would
-    fail every existing Gemini episode at the #543 cut-over."""
-    voices = VoiceConfig.from_tts_config(STORED_GEMINI_CONFIG, provider)
-
-    assert voices.host_voice and voices.guest_voice
-    assert voices.host_voice != voices.guest_voice
-
-
-@pytest.mark.parametrize("provider", ["openai", "elevenlabs", "edge"])
-def test_the_other_providers_still_require_voices(provider):
-    """Their schemas require voices at write time, so a missing one there is a
-    genuinely broken row, not a permitted shape."""
-    with pytest.raises(TTSError, match="missing a voice"):
-        VoiceConfig.from_tts_config({"model": "whatever"}, provider)
-
-
-def test_gemini_multi_synthesises_from_a_voiceless_stored_config(workdir):
-    client = fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        output = synthesise("gemini_multi", SCRIPT, STORED_GEMINI_CONFIG, workdir)
-
-    assert output.is_file()
-    configs = client.synthesize_speech.call_args.kwargs[
-        "voice"
-    ].multi_speaker_voice_config.speaker_voice_configs
-    assert [c.speaker_id for c in configs] == [
-        settings.ENGINE_GEMINI_HOST_VOICE,
-        settings.ENGINE_GEMINI_GUEST_VOICE,
-    ]
-
-
-def test_an_explicit_voice_still_wins_over_the_fallback(workdir):
-    voices = VoiceConfig.from_tts_config(GEMINI_CONFIG, "gemini_multi")
-
-    assert (voices.host_voice, voices.guest_voice) == ("Kore", "Charon")
-
-
-# --------------------------------------------------------------------------
 # Stored model ids are podcastfy-era values
 #
-# `model` is required at write time for four of the five providers, so a plain
+# `model` is required at write time for OpenAI and ElevenLabs, so a plain
 # `stored or default` never falls back — and the app's only config writer still
 # posts values the new endpoints cannot use. These lock in the defence for rows
 # already written.
@@ -973,7 +768,6 @@ def test_an_explicit_voice_still_wins_over_the_fallback(workdir):
 
 LEGACY_ELEVEN = {"model": "eleven_multilingual_v2",
                  "voice_1_id": "voiceA", "voice_2_id": "voiceB"}
-LEGACY_GEMINI = {"model": "en-US-Studio-MultiSpeaker", "language_code": "en-US"}
 
 
 def test_a_stored_non_v3_model_does_not_reach_text_to_dialogue(workdir):
@@ -997,57 +791,6 @@ def test_an_explicit_v3_model_is_still_honoured(workdir):
 
     kwargs = client.text_to_dialogue.convert.call_args.kwargs
     assert kwargs["model_id"] == "eleven_v3_conversational"
-
-
-def test_a_stored_studio_voice_name_is_not_sent_as_a_gemini_model(workdir):
-    """`en-US-Studio-MultiSpeaker` is a restricted *voice* name sitting in the
-    field that wants a model id — sending it asks for the wrong thing."""
-    client = fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", SCRIPT, LEGACY_GEMINI, workdir)
-
-    model = client.synthesize_speech.call_args.kwargs["voice"].model_name
-    assert model == settings.ENGINE_GEMINI_TTS_MODEL
-    assert model.startswith("gemini-")
-
-
-def test_an_explicit_gemini_tts_model_is_still_honoured(workdir):
-    client = fake_google_client()
-    config = {**LEGACY_GEMINI, "model": "gemini-2.5-pro-tts"}
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", SCRIPT, config, workdir)
-
-    assert client.synthesize_speech.call_args.kwargs["voice"].model_name == (
-        "gemini-2.5-pro-tts"
-    )
-
-
-def test_single_speaker_gemini_sends_a_model_only_when_it_is_one(workdir):
-    """Classic prebuilt voices take no model at all, so a Studio voice name in
-    that field must not be forwarded — but a real Gemini-TTS id must be."""
-    client = fake_google_client()
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini", SCRIPT, {**LEGACY_GEMINI, "voice_1": "a", "voice_2": "b"},
-                   workdir)
-    assert not client.synthesize_speech.call_args.kwargs["voice"].model_name
-
-    client = fake_google_client()
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini", SCRIPT,
-                   {**GEMINI_CONFIG, "model": "gemini-2.5-flash-tts"}, workdir)
-    assert client.synthesize_speech.call_args.kwargs["voice"].model_name == (
-        "gemini-2.5-flash-tts"
-    )
 
 
 def test_stored_openai_speed_is_forwarded(workdir):
@@ -1078,70 +821,6 @@ def test_speed_is_omitted_when_not_configured(workdir):
 
 
 # --------------------------------------------------------------------------
-# The voiceless legacy row — where the two earlier fixes compose
-# --------------------------------------------------------------------------
-
-def test_a_voiceless_legacy_gemini_row_gets_both_fallbacks_or_neither(workdir):
-    """This is the row the app actually wrote: no voices, and a Studio voice
-    name in the model field.
-
-    The voice fallback supplies Gemini-TTS prebuilt speakers; the model gate
-    suppresses `model_name` because the stored value is not a model id. Applied
-    independently they compose into a request pairing a Gemini-TTS-only voice
-    with no Gemini-TTS model — coherent in neither mode.
-    """
-    client = fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini", SCRIPT, LEGACY_GEMINI, workdir)
-
-    for call in client.synthesize_speech.call_args_list:
-        voice = call.kwargs["voice"]
-        assert voice.name in (
-            settings.ENGINE_GEMINI_HOST_VOICE,
-            settings.ENGINE_GEMINI_GUEST_VOICE,
-        )
-        assert voice.model_name == settings.ENGINE_GEMINI_TTS_MODEL
-
-
-def test_the_two_google_backends_agree_on_the_same_legacy_row(workdir):
-    """`gemini` and `gemini_multi` receive identical stored rows; resolving the
-    model differently between them is a bug in one of the two."""
-    single, multi = fake_google_client(), fake_google_client()
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=single
-    ):
-        synthesise("gemini", SCRIPT, LEGACY_GEMINI, workdir)
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=multi
-    ):
-        synthesise("gemini_multi", SCRIPT, LEGACY_GEMINI, workdir)
-
-    assert (
-        single.synthesize_speech.call_args.kwargs["voice"].model_name
-        == multi.synthesize_speech.call_args.kwargs["voice"].model_name
-    )
-
-
-def test_explicitly_chosen_classic_voices_still_take_no_model(workdir):
-    """A user who picked real prebuilt voices must not have a Gemini-TTS model
-    forced on them — the API would reject the pairing."""
-    client = fake_google_client()
-    classic = {"model": "en-US-Studio-MultiSpeaker", "language_code": "en-US",
-               "voice_1": "en-US-Journey-F", "voice_2": "en-US-Journey-D"}
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini", SCRIPT, classic, workdir)
-
-    assert not client.synthesize_speech.call_args.kwargs["voice"].model_name
-
-
-# --------------------------------------------------------------------------
 # Type-invalid stored values
 # --------------------------------------------------------------------------
 
@@ -1150,16 +829,15 @@ def test_explicitly_chosen_classic_voices_still_take_no_model(workdir):
     [
         {"model": "gpt-4o-mini-tts", "voice_1": 42, "voice_2": "echo"},
         {"model": 7, "voice_1": "alloy", "voice_2": "echo"},
-        {"model": "m", "voice_1": "alloy", "voice_2": "echo", "language_code": 9},
     ],
-    ids=["numeric-voice", "numeric-model", "numeric-language"],
+    ids=["numeric-voice", "numeric-model"],
 )
 def test_a_type_invalid_stored_value_is_a_config_error_not_a_pydantic_one(config):
     """Write-time validation checks key *presence*, not type, so these rows
     exist. The Celery task has to tell a misconfigured episode apart from a bug
     in this code, and a raw `ValidationError` says the wrong one."""
     with pytest.raises(TTSError, match="unusable value"):
-        VoiceConfig.from_tts_config(config, "openai")
+        VoiceConfig.from_tts_config(config)
 
 
 def test_a_numeric_string_speed_is_coerced_before_sending(workdir):
@@ -1173,90 +851,6 @@ def test_a_numeric_string_speed_is_coerced_before_sending(workdir):
     speeds = [c.kwargs["speed"] for c in client.audio.speech.create.call_args_list]
     assert speeds == [1.5] * len(SCRIPT.turns)
     assert all(isinstance(s, float) for s in speeds)
-
-
-# --------------------------------------------------------------------------
-# Google caps the request too
-# --------------------------------------------------------------------------
-
-def _long_script(turns: int = 40, chars: int = 400) -> Script:
-    return Script(
-        title="t", summary="s",
-        turns=[{"speaker": "host" if i % 2 == 0 else "guest", "text": "y" * chars}
-               for i in range(turns)],
-    )
-
-
-def test_gemini_multi_splits_a_script_past_the_markup_byte_limit(workdir):
-    """Google measures MultiSpeakerMarkup in bytes and caps it. A long-form
-    script is comfortably past that, so sending the whole conversation in one
-    call would fail the entire episode — the same defect class the ElevenLabs
-    backend batches to avoid."""
-    script = _long_script()
-    client = fake_google_client(count=32)
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", script, GEMINI_CONFIG, workdir)
-
-    assert client.synthesize_speech.call_count > 1
-    for call in client.synthesize_speech.call_args_list:
-        assert _serialized_markup_bytes(call) <= (
-            settings.ENGINE_GEMINI_MARKUP_BYTE_LIMIT
-        )
-
-
-def test_gemini_multi_preserves_turn_order_across_batches(workdir):
-    script = _long_script(turns=12, chars=500)
-    client = fake_google_client(count=32)
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", script, GEMINI_CONFIG, workdir)
-
-    sent = [
-        t.text
-        for call in client.synthesize_speech.call_args_list
-        for t in call.kwargs["input"].multi_speaker_markup.turns
-    ]
-    assert sent == [turn.text for turn in script.turns]
-
-
-def test_every_gemini_batch_declares_the_same_speakers(workdir):
-    """Each request is independent; a batch missing a speaker config would
-    render that speaker's turns in the wrong voice."""
-    client = fake_google_client(count=32)
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", _long_script(), GEMINI_CONFIG, workdir)
-
-    for call in client.synthesize_speech.call_args_list:
-        voice = call.kwargs["voice"]
-        aliases = {
-            c.speaker_alias
-            for c in voice.multi_speaker_voice_config.speaker_voice_configs
-        }
-        used = {t.speaker for t in call.kwargs["input"].multi_speaker_markup.turns}
-        assert used <= aliases
-        assert voice.model_name == "gemini-2.5-flash-tts"
-
-
-def test_byte_sizing_is_not_character_sizing():
-    """For a non-ASCII script the two differ several times over, so measuring
-    the wrong one silently overshoots Google's cap."""
-    text = "日本語のテキスト"
-
-    assert utf8_size(text) > len(text)
-
-    turns = [(0, "host", text * 100), (1, "guest", text * 100)]
-    by_bytes = batch_turns(turns, 2000, size=lambda t: utf8_size(t[2]))
-    by_chars = batch_turns(turns, 2000, size=lambda t: len(t[2]))
-
-    assert len(by_bytes) > len(by_chars)
 
 
 def test_a_mid_stream_transfer_failure_is_a_provider_error(workdir):
@@ -1275,268 +869,6 @@ def test_a_mid_stream_transfer_failure_is_a_provider_error(workdir):
     with patch("src.engine.tts.elevenlabs.ElevenLabs", return_value=client):
         with pytest.raises(TTSProviderError, match="Text-to-Dialogue call failed"):
             synthesise("elevenlabs", SCRIPT, ELEVEN_CONFIG, workdir)
-
-
-def test_gemini_multi_batches_a_non_ascii_script_by_bytes_not_characters(workdir):
-    """The helper is byte-aware, but that only matters if the backend passes it.
-    An ASCII script cannot tell the two apart — every character is one byte —
-    so this uses text where they differ threefold.
-    """
-    # Each character is 3 bytes in UTF-8.
-    text = "日本語" * 200  # 600 chars, 1800 bytes
-    script = Script(
-        title="t", summary="s",
-        turns=[{"speaker": "host" if i % 2 == 0 else "guest", "text": text}
-               for i in range(6)],
-    )
-    client = fake_google_client(count=32)
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", script, GEMINI_CONFIG, workdir)
-
-    limit = settings.ENGINE_GEMINI_MARKUP_BYTE_LIMIT
-    # Sized by characters these six turns would fit in one request; by bytes
-    # they cannot.
-    assert sum(len(t.text) for t in script.turns) <= limit
-    assert client.synthesize_speech.call_count > 1
-
-    for call in client.synthesize_speech.call_args_list:
-        assert _serialized_markup_bytes(call) <= limit
-
-
-def test_the_counted_size_covers_what_is_actually_serialized(workdir):
-    """Regression for a defect in the cap itself: counting only turn text left
-    each turn's speaker alias and field framing uncounted, and because packing
-    is greedy every batch sat right at the counted limit — so the uncounted
-    remainder pushed the real request over it.
-
-    40 turns of 100 bytes counted 4,000 and serialized to 4,420.
-    """
-    script = Script(
-        title="t", summary="s",
-        turns=[{"speaker": "host" if i % 2 == 0 else "guest", "text": "y" * 100}
-               for i in range(40)],
-    )
-    client = fake_google_client(count=32)
-
-    with patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient", return_value=client
-    ):
-        synthesise("gemini_multi", script, GEMINI_CONFIG, workdir)
-
-    for call in client.synthesize_speech.call_args_list:
-        assert _serialized_markup_bytes(call) <= (
-            settings.ENGINE_GEMINI_MARKUP_BYTE_LIMIT
-        )
-
-
-def test_missing_google_credentials_is_a_provider_error(workdir):
-    """google-cloud clients resolve credentials eagerly in __init__, and
-    DefaultCredentialsError is a GoogleAuthError — not a GoogleAPIError — so it
-    would escape unclassified. Nothing in this repo wires up ADC, which makes
-    it the likely first failure rather than an exotic one."""
-    from google.auth import exceptions as google_auth_exceptions
-
-    with patch.object(settings, "GOOGLE_CLOUD_CREDENTIALS", None), patch(
-        "src.engine.tts.gemini.texttospeech.TextToSpeechClient",
-        side_effect=google_auth_exceptions.DefaultCredentialsError("no ADC"),
-    ):
-        with pytest.raises(TTSProviderError, match="credentials are unavailable"):
-            synthesise("gemini_multi", SCRIPT, GEMINI_CONFIG, workdir)
-
-
-SERVICE_ACCOUNT_EMAIL = "tts@podcast-test.iam.gserviceaccount.com"
-
-
-@pytest.fixture(scope="module")
-def service_account_info() -> dict:
-    """A structurally real service-account key. Building a client from it makes
-    no network call — tokens are only minted on the first request."""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
-    return {
-        "type": "service_account",
-        "project_id": "podcast-test",
-        "private_key_id": "0" * 40,
-        "private_key": pem,
-        "client_email": SERVICE_ACCOUNT_EMAIL,
-        "client_id": "1",
-        "token_uri": "https://oauth2.googleapis.com/token",
-    }
-
-
-@pytest.fixture
-def no_adc(monkeypatch):
-    """A host with no Application Default Credentials at all."""
-    from google.auth import exceptions as google_auth_exceptions
-
-    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
-    with patch(
-        "google.auth.default",
-        side_effect=google_auth_exceptions.DefaultCredentialsError("no ADC"),
-    ):
-        yield
-
-
-@pytest.mark.parametrize("form", ["json", "path"])
-@pytest.mark.parametrize("provider", ["gemini", "gemini_multi"])
-def test_google_credentials_setting_synthesises_without_adc(
-    provider, form, service_account_info, no_adc, workdir, tmp_path
-):
-    """#578: the setting was declared and read by nothing, so both Google
-    backends depended on ADC that nothing in the repo provisions. The client is
-    constructed for real here; only the network call is faked."""
-    import json
-
-    from google.cloud import texttospeech
-
-    value = json.dumps(service_account_info)
-    if form == "path":
-        key_file = tmp_path / "sa.json"
-        key_file.write_text(value)
-        value = str(key_file)
-
-    built = []
-    real_init = texttospeech.TextToSpeechClient.__init__
-
-    def recording_init(self, *args, **kwargs):
-        real_init(self, *args, **kwargs)
-        built.append(self)
-
-    with patch.object(settings, "GOOGLE_CLOUD_CREDENTIALS", value), patch.object(
-        texttospeech.TextToSpeechClient, "__init__", recording_init
-    ), patch.object(
-        texttospeech.TextToSpeechClient,
-        "synthesize_speech",
-        autospec=True,
-        return_value=MagicMock(audio_content=MP3),
-    ):
-        path = synthesise(provider, SCRIPT, GEMINI_CONFIG, workdir)
-
-    assert path.parent == workdir
-    assert built[0].transport._credentials.service_account_email == (
-        SERVICE_ACCOUNT_EMAIL
-    )
-
-
-@pytest.mark.parametrize(
-    "value, file_body",
-    [
-        ("{not json", None),
-        ("{}", None),
-        ("/nonexistent/sa.json", None),
-        ("FILE", "not json"),
-        ("FILE", "[]"),  # valid JSON, not an object: google-auth raises AttributeError
-        # Required fields present but private_key null (an unrendered secrets
-        # template). google-auth 2.55 raises ValueError here; this pins it so a
-        # bump that turns it into an AttributeError fails CI (PR #613 review).
-        ('{"type": "service_account", "client_email": "a@b.iam.gserviceaccount.com",'
-         ' "token_uri": "https://oauth2.googleapis.com/token", "private_key": null}',
-         None),
-    ],
-)
-def test_an_unusable_google_credentials_setting_is_a_provider_error(
-    value, file_body, no_adc, workdir, tmp_path
-):
-    """A typo in the setting must fail like missing ADC does — a classified
-    TTSProviderError — and must not fall back to ADC, which would mask it."""
-    if file_body is not None:
-        key_file = tmp_path / "sa.json"
-        key_file.write_text(file_body)
-        value = str(key_file)
-    with patch.object(settings, "GOOGLE_CLOUD_CREDENTIALS", value):
-        with pytest.raises(TTSProviderError, match="GOOGLE_CLOUD_CREDENTIALS"):
-            synthesise("gemini", SCRIPT, GEMINI_CONFIG, workdir)
-
-
-def test_a_sentry_event_for_a_bad_credential_carries_no_key_material(
-    service_account_info, no_adc, workdir
-):
-    """Sentry attaches frame locals by default, and the setting is a private
-    key. The event is built by the real SDK through init_sentry()'s own config;
-    only the transport is swapped so nothing leaves the process."""
-    import json
-
-    import sentry_sdk
-    from sentry_sdk.transport import Transport
-
-    from src.logging_config import init_sentry
-
-    class Capture(Transport):
-        def __init__(self, options=None):
-            super().__init__(options)
-            self.payloads = []
-
-        def capture_envelope(self, envelope):
-            self.payloads.extend(item.get_bytes() for item in envelope.items)
-
-    transport = Capture()
-    real_init = sentry_sdk.init
-    broken = dict(service_account_info)
-    broken.pop("client_email")  # a usable-looking key google-auth still rejects
-    try:
-        with patch.object(settings, "SENTRY_DSN", "https://k@example.com/1"), patch(
-            "sentry_sdk.init",
-            lambda **kw: real_init(
-                **kw, transport=transport, default_integrations=False,
-                auto_enabling_integrations=False,
-            ),
-        ), patch.object(settings, "GOOGLE_CLOUD_CREDENTIALS", json.dumps(broken)):
-            assert init_sentry() is True
-            try:
-                synthesise("gemini", SCRIPT, GEMINI_CONFIG, workdir)
-            except TTSProviderError:
-                sentry_sdk.capture_exception()
-            sentry_sdk.flush()
-    finally:
-        sentry_sdk.get_client().close()
-        sentry_sdk.get_global_scope().set_client(None)
-
-    event = b"".join(transport.payloads).decode()
-    assert "TTSProviderError" in event
-    assert "PRIVATE KEY" not in event
-    assert broken["private_key"][40:80] not in event
-
-
-def test_the_provider_error_never_echoes_the_credential(
-    service_account_info, no_adc, workdir
-):
-    """The setting holds a private key; the error lands in task logs and the
-    episode's error field."""
-    import json
-
-    broken = dict(service_account_info, token_uri=None)
-    broken.pop("client_email")
-    value = json.dumps(broken)
-    with patch.object(settings, "GOOGLE_CLOUD_CREDENTIALS", value):
-        with pytest.raises(TTSProviderError) as excinfo:
-            synthesise("gemini", SCRIPT, GEMINI_CONFIG, workdir)
-
-    assert "PRIVATE KEY" not in str(excinfo.value)
-    # The chained google-auth / JSONDecodeError (whose .doc is the whole
-    # credential) must not ride along on the traceback either.
-    assert excinfo.value.__cause__ is None
-    assert excinfo.value.__suppress_context__
-
-
-def test_a_present_but_empty_language_code_falls_back_to_the_default():
-    """Write validation checks key presence only, so this row stores cleanly —
-    and an empty language code is an INVALID_ARGUMENT at synthesis. Every
-    neighbouring field already treats present-empty as absent."""
-    voices = VoiceConfig.from_tts_config(
-        {"model": "gemini-2.5-flash-tts", "language_code": ""}, "gemini_multi"
-    )
-
-    assert voices.language_code == "en-US"
 
 
 def test_elevenlabs_closes_its_http_client_after_synthesis(workdir):

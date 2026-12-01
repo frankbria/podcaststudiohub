@@ -21,7 +21,7 @@ from src.models.tts_configuration import TTSConfiguration
 from src.models.user import User
 from src.tasks.podcast_generation import _load_native_inputs
 
-GEMINI_MULTI = {"model": "gemini-2.5-flash-tts", "language_code": "en-US"}
+EDGE = {"voice_1": "en-US-AriaNeural", "voice_2": "en-US-GuyNeural"}
 ELEVENLABS = {"model": "eleven_v3", "voice_1_id": "voiceA", "voice_2_id": "voiceB"}
 
 
@@ -82,18 +82,18 @@ def make_episode():
 
 
 def test_the_episode_config_is_read_with_its_stored_provider_name(make_episode):
-    episode_id, user_id = make_episode(episode_tts=("gemini_multi", GEMINI_MULTI))
+    episode_id, user_id = make_episode(episode_tts=("edge", EDGE))
 
-    assert _load_native_inputs(episode_id) == (user_id, "gemini_multi", GEMINI_MULTI, {})
+    assert _load_native_inputs(episode_id) == (user_id, "edge", EDGE, {})
 
 
 def test_the_episode_config_wins_over_the_project_default(make_episode):
     episode_id, _ = make_episode(
-        episode_tts=("gemini_multi", GEMINI_MULTI),
+        episode_tts=("edge", EDGE),
         project_tts=("elevenlabs", ELEVENLABS),
     )
 
-    assert _load_native_inputs(episode_id)[1] == "gemini_multi"
+    assert _load_native_inputs(episode_id)[1] == "edge"
 
 
 def test_the_project_default_applies_when_the_episode_has_none(make_episode):

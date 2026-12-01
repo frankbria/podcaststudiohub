@@ -24,7 +24,7 @@ class TTSConfiguration(Base):
     # Configuration info
     name = Column(Text, nullable=False)
 
-    # TTS provider: 'openai', 'elevenlabs', 'gemini', 'gemini_multi', 'edge'
+    # TTS provider: 'openai', 'elevenlabs', 'edge'
     provider = Column(Text, nullable=False, index=True)
 
     # TTS configuration
@@ -41,10 +41,6 @@ class TTSConfiguration(Base):
     #   "voice_2_id": "AZnzlk1XvdvUeBnXmlld",
     #   "stability": 0.5,
     #   "similarity_boost": 0.75
-    # }
-    # Gemini/Gemini Multi: {
-    #   "model": "en-US-Studio-MultiSpeaker",
-    #   "language_code": "en-US"
     # }
     # Edge: {
     #   "voice_1": "en-US-AriaNeural",

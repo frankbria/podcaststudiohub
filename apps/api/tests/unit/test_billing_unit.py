@@ -79,7 +79,7 @@ class TestPricingConfig:
 class TestMinutePricing:
 	def test_free_tier_has_standard_voices_only(self):
 		from src.utils.pricing import is_tts_provider_allowed
-		for provider in ("openai", "gemini", "gemini_multi", "edge"):
+		for provider in ("openai", "edge"):
 			assert is_tts_provider_allowed("free", provider)
 		assert not is_tts_provider_allowed("free", "elevenlabs")
 		# "google" was never an engine provider (the old list's mismatch).
@@ -99,7 +99,7 @@ class TestMinutePricing:
 		# 2000 words at 150 wpm = 13.3 → 14 minutes; ElevenLabs counts 4x.
 		assert estimated_billable_minutes(2000, "openai") == 14
 		assert estimated_billable_minutes(2000, "elevenlabs") == 56
-		assert estimated_billable_minutes(None, "gemini") == 14  # engine default
+		assert estimated_billable_minutes(None, "edge") == 14  # engine default
 		assert estimated_billable_minutes(100, "edge") == 1
 
 	def test_estimate_follows_the_voice_speed(self):
@@ -119,7 +119,7 @@ class TestMinutePricing:
 		assert billable_minutes_for_duration(61.0, "openai") == 2
 		assert billable_minutes_for_duration(800.0, "elevenlabs") == 56
 		# A zero-length file still counts as one started minute.
-		assert billable_minutes_for_duration(0.0, "gemini") == 1
+		assert billable_minutes_for_duration(0.0, "edge") == 1
 
 
 # ---------------------------------------------------------------------------

@@ -11,18 +11,15 @@ from datetime import datetime
 from typing import Optional, List, Literal
 
 
-VALID_PROVIDERS = {"openai", "elevenlabs", "gemini", "gemini_multi", "edge"}
+VALID_PROVIDERS = {"openai", "elevenlabs", "edge"}
 
 OPENAI_REQUIRED_KEYS = {"model", "voice_1", "voice_2"}
 ELEVENLABS_REQUIRED_KEYS = {"model", "voice_1_id", "voice_2_id"}
-GEMINI_REQUIRED_KEYS = {"model", "language_code"}
 EDGE_REQUIRED_KEYS = {"voice_1", "voice_2"}
 
 PROVIDER_REQUIRED_KEYS = {
 	"openai": OPENAI_REQUIRED_KEYS,
 	"elevenlabs": ELEVENLABS_REQUIRED_KEYS,
-	"gemini": GEMINI_REQUIRED_KEYS,
-	"gemini_multi": GEMINI_REQUIRED_KEYS,
 	"edge": EDGE_REQUIRED_KEYS,
 }
 
@@ -76,7 +73,7 @@ class TTSConfigCreate(BaseModel):
 		max_length=255,
 		description="Configuration name"
 	)
-	provider: Literal["openai", "elevenlabs", "gemini", "gemini_multi", "edge"] = Field(
+	provider: Literal["openai", "elevenlabs", "edge"] = Field(
 		...,
 		description="TTS provider type"
 	)
@@ -109,7 +106,7 @@ class TTSConfigUpdate(BaseModel):
 		max_length=255,
 		description="Configuration name"
 	)
-	provider: Optional[Literal["openai", "elevenlabs", "gemini", "gemini_multi", "edge"]] = Field(
+	provider: Optional[Literal["openai", "elevenlabs", "edge"]] = Field(
 		None,
 		description="TTS provider type"
 	)

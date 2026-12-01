@@ -423,7 +423,7 @@ def _run_native_engine(
     _check_hold_covers_voice(episode_id, tts_provider, tts_config, conversation_config)
     conversation_config = _named_for_show(conversation_config, show)
     # Resolved before any paid call, so a misconfigured episode fails for free.
-    VoiceConfig.from_tts_config(tts_config, provider=tts_provider)
+    VoiceConfig.from_tts_config(tts_config)
 
     script, sources = _paid_script(
         task, episode_id, text_content, urls, conversation_config, longform

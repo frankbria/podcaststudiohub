@@ -916,7 +916,7 @@ describe('EpisodePage TTS config creation', () => {
     )
   })
 
-  it('does not offer the Gemini providers while the platform has no Google key (#615)', async () => {
+  it('offers exactly the three voice providers the engine has', async () => {
     global.fetch = mockEpisodeFetchRouter()
     render(<EpisodePage />)
     await screen.findByText('Test Episode')
@@ -926,7 +926,7 @@ describe('EpisodePage TTS config creation', () => {
 
     expect(await screen.findByRole('option', { name: 'ElevenLabs' })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'Edge TTS (Free)' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: /gemini/i })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('option')).toHaveLength(3)
   })
 
   it('requires voice IDs before an ElevenLabs configuration can be saved', async () => {

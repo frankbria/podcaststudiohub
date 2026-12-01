@@ -1766,6 +1766,73 @@ class TestPr748RoundTwentyGuards:
 		bs._stripe_module.Subscription.modify.assert_not_called()
 
 
+class TestPr748RoundTwentyOneGuards:
+	"""Third-party review, round 21 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_payment_caught_before_the_cancel_leaves_every_invoice_as_it_was(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The customer pays the older invoice by hand mid-click: the cancel is
+		# refused before the latest invoice is written off, and the older
+		# one collects again.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r21a", "sub_r21a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.side_effect = [
+			{"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]},
+			{
+				"data": [
+					{"id": "in_latest", "status": "open"},
+					{"id": "in_older", "status": "paid", "amount_paid": 2500,
+					 "status_transitions": {"paid_at": int(time.time())}},
+				]
+			},
+		]
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_older", "status": "open"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		assert bs._stripe_module.Invoice.modify.call_args_list == [
+			call("in_older", auto_advance=False), call("in_older", auto_advance=True),
+		]
+
+	@pytest.mark.asyncio
+	async def test_a_payment_from_an_earlier_period_minutes_ago_does_not_refuse(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# Last period's invoice was paid three minutes ago; the current one
+		# is still unpaid, so ending the subscription goes ahead.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r21b", "sub_r21b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		earlier = {
+			"id": "in_earlier", "status": "paid", "amount_paid": 2500,
+			"status_transitions": {"paid_at": int(time.time()) - 180},
+		}
+		bs._stripe_module.Invoice.list.side_effect = [
+			{"data": [{"id": "in_latest", "status": "open"}, earlier]},
+			{"data": [{"id": "in_latest", "status": "open"}, earlier]},
+			{"data": []},
+		]
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert sub.tier == "free"
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
+		bs._stripe_module.Subscription.cancel.assert_called_once()
+
+
 class TestRoundTenGuards:
 	"""Third-party review, round 10 (PR #748)."""
 

@@ -101,6 +101,13 @@ describe("an unpaid subscription already moved to Free", () => {
     expect(planAction(unpaid, plans, free)).toEqual({ kind: "end" })
   })
 
+  it("can only stop renewing when Stripe shows the subscription paid", () => {
+    // The API refuses to end a paid subscription at once; it can stop it renewing.
+    expect(planAction(overview("free", "sub_1"), plans, free)).toEqual({ kind: "stop" })
+    expect(planAction(overview("free", "sub_1", undefined, { status: "trialing" }), plans, free)).toEqual({ kind: "stop" })
+    expect(planAction(overview("free", "sub_1", undefined, { auto_renew: false }), plans, free)).toEqual({ kind: "current" })
+  })
+
   it("is not a paid plan in force", () => {
     expect(paidPlanActive(overview("free", "sub_1", undefined, { status: "past_due" }))).toBe(false)
     expect(paidPlanActive(overview("pro", "sub_1", undefined, { status: "past_due" }))).toBe(false)

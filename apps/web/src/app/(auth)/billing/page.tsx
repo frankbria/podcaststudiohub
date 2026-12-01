@@ -63,6 +63,8 @@ function actionLabel(action: PlanAction, plan: Plan): string {
       return "Switch to Free"
     case "end":
       return "Cancel unpaid subscription"
+    case "stop":
+      return "Stop renewal"
     case "change":
       return action.action === "upgrade" ? `Upgrade to ${plan.name}` : `Switch to ${plan.name}`
     case "checkout":
@@ -187,6 +189,11 @@ function BillingContent() {
       !window.confirm("Cancel your unpaid subscription now? You'll stay on Free and won't be charged again.")
     )
       return
+    if (
+      action.kind === "stop" &&
+      !window.confirm("Stop your subscription renewing? It ends at the end of the current billing period, and you won't be charged again.")
+    )
+      return
     setBusyPlan(plan.id)
     try {
       if (action.kind === "checkout") {
@@ -207,13 +214,14 @@ function BillingContent() {
       // "keep" clears the cancellation, charges nothing, and is refused if
       // the plan changed elsewhere since this page loaded.
       // An unpaid subscription on Free ends now: it grants nothing to run out.
+      // A paid one on Free stops renewing and ends with its period.
       // Every plan change names the subscription this page shows (null for none),
       // so it is refused if the account's subscription changed since the page loaded.
       const subscriptionRef = { subscription_id: data?.overview.subscription.stripe_subscription_id ?? null }
       const payload =
         action.kind === "end"
           ? { action: "cancel", at_period_end: false, only_if_unpaid: true, ...subscriptionRef }
-          : action.kind === "cancel"
+          : action.kind === "cancel" || action.kind === "stop"
           ? { action: "cancel", at_period_end: true, ...subscriptionRef }
           : action.kind === "keep"
             ? { action: "keep", tier: action.tier, ...subscriptionRef }
@@ -231,6 +239,8 @@ function BillingContent() {
       showSuccessToast(
         action.kind === "end"
           ? "Your unpaid subscription is canceled."
+          : action.kind === "stop"
+          ? "Your subscription won't renew."
           : action.kind === "cancel"
           ? (body as { tier?: string }).tier === "free"
             ? "You're now on Free."
@@ -334,7 +344,7 @@ function BillingContent() {
               <CardFooter>
                 <Button
                   className="w-full"
-                  variant={action.kind === "current" || action.kind === "cancel" || action.kind === "end" ? "outline" : "default"}
+                  variant={action.kind === "current" || action.kind === "cancel" || action.kind === "end" || action.kind === "stop" ? "outline" : "default"}
                   disabled={action.kind === "current" || pendingFree || busyPlan !== null}
                   onClick={() => void choose(plan, action)}
                 >

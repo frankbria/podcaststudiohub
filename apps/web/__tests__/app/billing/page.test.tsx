@@ -281,6 +281,24 @@ describe('BillingPage', () => {
     )
   })
 
+  it('stops a paid subscription on Free renewing rather than ending it now', async () => {
+    jest.spyOn(window, 'confirm').mockReturnValue(true)
+    const fetchMock = mockApi([overview('free', 'sub_1', true, 'active'), overview('free', 'sub_1', false, 'active')])
+
+    render(<BillingPage />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Stop renewal' }))
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/proxy/billing/subscription',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ action: 'cancel', at_period_end: true, subscription_id: 'sub_1' }),
+        })
+      )
+    )
+  })
+
   it('switches a plan with no Stripe subscription to Free right away', async () => {
     const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
     const fetchMock = mockApi([overview('pro', null), overview('free', null)], { tier: 'free' })

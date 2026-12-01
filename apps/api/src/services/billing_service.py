@@ -4,7 +4,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -690,9 +690,22 @@ def _paid_since_loaded(stripe_sub: dict[str, Any]) -> bool:
 	return stripe_sub.get("status") in _PAID_STATUSES and latest_status != "void"
 
 
-# How far back a payment counts as landing after the page was loaded: covers
-# a page left open a few minutes and the gap between Stripe's clock and ours.
-_RECENT_PAYMENT_SECONDS = 300
+# How far before our own clock a payment still counts as landing during this
+# request: the gap between Stripe's clock and ours, and no more, so a payment
+# from an earlier billing period a few minutes back isn't mistaken for one.
+# Payments made while the request runs are caught exactly by comparing reads.
+_RECENT_PAYMENT_SECONDS = 60
+
+
+def _paid_invoice_ids(invoices: List[Dict[str, Any]]) -> Set[str]:
+	"""Ids of the invoices that took money."""
+	return {
+		invoice["id"]
+		for invoice in invoices
+		if invoice.get("id")
+		and invoice.get("status") == "paid"
+		and (invoice.get("amount_paid") or 0) > 0
+	}
 
 
 def _paid_recently(invoice: Dict[str, Any], checked_at: int) -> bool:
@@ -929,8 +942,9 @@ async def cancel_subscription(
 
 	``only_if_unpaid`` is the billing page's "end my unpaid subscription": it
 	rechecks Stripe and refuses when the subscription has been paid since the
-	page loaded, voids the latest invoice so a payment can't land mid-click and
-	then be thrown away, cancels, and only then voids older open invoices.
+	page loaded, pauses older open invoices, checks once more for a payment,
+	voids the latest invoice so a payment can't land mid-click and then be
+	thrown away, cancels, and only then voids the older open invoices.
 	"""
 	if only_if_unpaid and at_period_end:
 		# Ending an unpaid subscription voids what it owes, which can end it in
@@ -997,6 +1011,7 @@ async def cancel_subscription(
 				# read) has already left the open ones, and is a payment.
 				latest_id, latest_status = _latest_invoice_of(stripe_sub)
 				invoices = _list_invoices(sub.stripe_subscription_id)
+				paid_before = _paid_invoice_ids(invoices)
 				if any(_paid_recently(invoice, checked_at) for invoice in invoices):
 					raise HTTPException(
 						status_code=status.HTTP_409_CONFLICT,
@@ -1010,8 +1025,9 @@ async def cancel_subscription(
 				# shows it paid and the cancel stops with 409), and if the
 				# subscription stays they collect again as before. They are
 				# voided only once the cancel has happened. The current
-				# period's invoice is the one voided now, and last, so a
-				# refused cancel never leaves any invoice written off.
+				# period's invoice is the one voided now, after the last
+				# check for payments, so no refusal of this click ever
+				# leaves an invoice written off.
 				older_open = [
 					invoice["id"]
 					for invoice in invoices
@@ -1024,9 +1040,23 @@ async def cancel_subscription(
 					for invoice_id in older_open:
 						if _pause_collection(invoice_id):
 							paused_ids.append(invoice_id)
-					# Holding a draft that was finalized meanwhile voids it, and
-					# voiding one that turns out a draft holds it; either way
-					# what happened is recorded for a failed cancel to undo.
+					# Nothing stops a customer paying an invoice by hand on
+					# Stripe's invoice page (one on hold included), so the
+					# invoices are read once more, before anything is written
+					# off: a refusal here leaves every invoice as it was (the
+					# paused ones are released). Any invoice paid now that
+					# wasn't in the first read is a payment made meanwhile.
+					if _paid_invoice_ids(_list_invoices(sub.stripe_subscription_id)) - paid_before:
+						raise HTTPException(
+							status_code=status.HTTP_409_CONFLICT,
+							detail=_PAID_SINCE_LOADED,
+						)
+					# The current period's invoice is settled last. Holding a
+					# draft that was finalized meanwhile voids it, and voiding
+					# one that turns out a draft holds it; either way what
+					# happened is recorded for a failed cancel to undo. Both
+					# refuse with 409, before writing anything off, if the
+					# invoice has been paid.
 					held: Optional[bool] = None
 					if latest_id and latest_status == "draft":
 						# A draft already on manual hold stays as it is.
@@ -1038,27 +1068,9 @@ async def cancel_subscription(
 						paused_ids.append(latest_id)
 					elif held is False:
 						latest_void = True
-					# Nothing stops a customer paying an invoice by hand on
-					# Stripe's invoice page (one on manual hold included), so
-					# the invoices are read once more just before the cancel;
-					# that leaves a window of one request.
-					if any(
-						_paid_recently(invoice, checked_at)
-						for invoice in _list_invoices(sub.stripe_subscription_id)
-					):
-						raise HTTPException(
-							status_code=status.HTTP_409_CONFLICT,
-							detail=_PAID_SINCE_LOADED,
-						)
 				except HTTPException as refused:
 					# 409: a payment landed, so the subscription stays as it
 					# was. Otherwise the cancel can be retried.
-					if refused.status_code == status.HTTP_409_CONFLICT and latest_void:
-						logger.error(
-							"A payment landed while ending unpaid subscription %s for user %s, "
-							"after its latest invoice was voided; check it in Stripe",
-							sub.stripe_subscription_id, user_id,
-						)
 					_after_failed_unpaid_cancel(
 						sub.stripe_subscription_id, user_id, paused_ids,
 						stop_renewal=refused.status_code != status.HTTP_409_CONFLICT and latest_void,

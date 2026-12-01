@@ -506,6 +506,34 @@ async def change_subscription_tier(
 	return sub
 
 
+def _void_open_invoices(subscription_id: str) -> None:
+	"""Void what an unpaid subscription still owes, refusing if it was just paid.
+
+	Voiding only succeeds on an unpaid invoice, so it is the step that settles
+	the race with a payment retry: once an invoice is void it can't be charged,
+	and if the charge landed first the void fails and we learn it was paid.
+	"""
+	invoices = _as_dict(
+		_stripe_module.Invoice.list(subscription=subscription_id, status="open", limit=100)  # type: ignore[union-attr]
+	)
+	for invoice in invoices.get("data") or []:
+		try:
+			_stripe_module.Invoice.void_invoice(invoice["id"])  # type: ignore[union-attr]
+		except _stripe_error_class():
+			current = _as_dict(_stripe_module.Invoice.retrieve(invoice["id"]))  # type: ignore[union-attr]
+			if current.get("status") == "paid":
+				raise HTTPException(
+					status_code=status.HTTP_409_CONFLICT,
+					detail=_PAID_SINCE_LOADED,
+				)
+			if current.get("status") != "void":
+				raise
+
+
+_PAID_SINCE_LOADED = "Your payment has gone through. Reload this page to see your plan."
+_BILLING_UNREACHABLE = "Billing couldn't be reached just now, so your plan hasn't changed. Try again in a moment."
+
+
 async def cancel_subscription(
 	db: AsyncSession,
 	user_id: UUID,
@@ -516,33 +544,59 @@ async def cancel_subscription(
 	"""Cancel subscription, in Stripe first when there is a Stripe subscription.
 
 	``only_if_unpaid`` is the billing page's "end my unpaid subscription": it
-	rechecks Stripe and refuses when the subscription has been paid since the
-	page loaded, so a payment that lands mid-click is never thrown away.
+	rechecks Stripe and voids what is owed before cancelling, and refuses when
+	the subscription has been paid since the page loaded, so a payment that
+	lands mid-click is never taken and then thrown away.
 	"""
 	sub = await get_or_create_subscription(db, user_id, tenant_id)
-	stripe_period = _stripe_enabled() and _has_live_stripe_subscription(sub)
+	live = _has_live_stripe_subscription(sub)
 
-	if stripe_period:
+	if live and not _stripe_enabled():
+		# The plan is held by Stripe, which can't be reached to end it; changing
+		# it here alone would drop a paid plan while Stripe keeps billing.
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail=_BILLING_UNREACHABLE,
+		)
+
+	if live:
 		_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
-		if only_if_unpaid:
-			stripe_sub = _as_dict(
-				_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
-			)
-			if stripe_sub.get("status") in _PAID_STATUSES:
-				raise HTTPException(
-					status_code=status.HTTP_409_CONFLICT,
-					detail="Your payment has gone through. Reload this page to see your plan.",
+		try:
+			if only_if_unpaid:
+				stripe_sub = _as_dict(
+					_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
 				)
-		if at_period_end:
-			_stripe_module.Subscription.modify(  # type: ignore[union-attr]
-				sub.stripe_subscription_id, cancel_at_period_end=True
-			)
-		else:
-			_stripe_module.Subscription.cancel(sub.stripe_subscription_id)  # type: ignore[union-attr]
+				if stripe_sub.get("status") in _PAID_STATUSES:
+					raise HTTPException(
+						status_code=status.HTTP_409_CONFLICT,
+						detail=_PAID_SINCE_LOADED,
+					)
+				_void_open_invoices(sub.stripe_subscription_id)
+			if at_period_end:
+				_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+					sub.stripe_subscription_id, cancel_at_period_end=True
+				)
+			else:
+				try:
+					_stripe_module.Subscription.cancel(sub.stripe_subscription_id)  # type: ignore[union-attr]
+				except _stripe_error_class():
+					# Voiding an incomplete subscription's first invoice ends it
+					# in Stripe on its own; anything else is a real failure.
+					current = _as_dict(
+						_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
+					)
+					if current.get("status") not in _STRIPE_ENDED_STATUSES:
+						raise
+		except _stripe_error_class() as exc:
+			logger.warning("Cancelling subscription for user %s failed in Stripe: %s", user_id, exc)
+			raise HTTPException(
+				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+				detail=_BILLING_UNREACHABLE,
+			) from exc
 
 	if at_period_end:
 		sub.auto_renew = False
-		if not stripe_period:
+		if not live:
 			# No Stripe subscription means no period-end event will ever arrive
 			# to finish the switch, so a plan assigned without Stripe (dev/test)
 			# moves to Free now instead of staying paid indefinitely.

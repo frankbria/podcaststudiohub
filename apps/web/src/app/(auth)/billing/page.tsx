@@ -180,7 +180,8 @@ function BillingContent() {
         return
       }
       // Choosing the current plan again undoes a scheduled switch to Free:
-      // the API's same-plan change clears the cancellation and charges nothing.
+      // "keep" clears the cancellation, charges nothing, and is refused if
+      // the plan changed elsewhere since this page loaded.
       // An unpaid subscription on Free ends now: it grants nothing to run out.
       const payload =
         action.kind === "end"
@@ -188,7 +189,7 @@ function BillingContent() {
           : action.kind === "cancel"
           ? { action: "cancel", at_period_end: true }
           : action.kind === "keep"
-            ? { action: "upgrade", tier: action.tier }
+            ? { action: "keep", tier: action.tier }
             : { action: action.action, tier: action.tier }
       const response = await fetch("/api/proxy/billing/subscription", {
         method: "PATCH",

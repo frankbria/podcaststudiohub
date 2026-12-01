@@ -1055,6 +1055,95 @@ class TestChangeSubscriptionTier:
 		assert sub.tier == "pro"
 
 
+class TestRoundTenGuards:
+	"""Third-party review, round 10 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_keep_refuses_when_the_plan_changed_elsewhere(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The page showed "Keep Pro", but the subscription moved to Creator in another tab.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_k10", "sub_k10", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_creator_test"}}]},
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro", keep_only=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_keep_still_clears_a_scheduled_switch_on_the_same_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_k10b", "sub_k10b", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro", keep_only=True)
+
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_k10b", cancel_at_period_end=False)
+		assert sub.auto_renew is True
+
+	@pytest.mark.parametrize("tier", ["free", "pro"])
+	@pytest.mark.asyncio
+	async def test_keep_refuses_without_a_live_subscription_or_for_free(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, tier: str
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		subscription = "sub_k10c" if tier == "free" else None
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_k10c", subscription, "pro")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, tier, keep_only=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_keep_without_stripe_refuses_a_different_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		import src.services.billing_service as bs
+		monkeypatch.setattr(bs, "_stripe_enabled", lambda: False)
+		user_id = await _register_user(client, email_prefix="billing_unit_", full_name="Billing Unit Test User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		await bs.update_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro", keep_only=True)
+		assert exc.value.status_code == 409
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator", keep_only=True)
+		assert sub.tier == "creator"
+
+	@pytest.mark.parametrize("tier", ["free", "pro"])
+	@pytest.mark.asyncio
+	async def test_a_stripe_failure_scheduling_or_keeping_is_a_503(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, tier: str
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_k10d", "sub_k10d", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test"}}]},
+		}
+		bs._stripe_module.Subscription.modify.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, tier)
+
+		assert exc.value.status_code == 503
+
+
 class TestRoundFourGuards:
 	"""Third-party review, round 4 (PR #746)."""
 

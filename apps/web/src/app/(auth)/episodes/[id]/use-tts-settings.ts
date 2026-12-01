@@ -50,13 +50,16 @@ export function useTtsSettings({
           fetch("/api/proxy/billing/plans"),
         ])
         if (cancelled) return
-        if (overviewRes.ok) setPlanOverview((await overviewRes.json()) as BillingOverview)
+        // A failed read clears the last plan seen rather than keeping its
+        // limits: the plan may have changed since, and the server still checks.
+        setPlanOverview(overviewRes.ok ? ((await overviewRes.json()) as BillingOverview) : null)
         if (plansRes.ok) {
           const multiplier = ((await plansRes.json()) as Partial<PlansResponse>).premium_minute_multiplier
           if (typeof multiplier === "number") setPremiumMultiplier(multiplier)
         }
       } catch {
         // Leave the dialog unrestricted; generation still checks the plan.
+        if (!cancelled) setPlanOverview(null)
       }
     })()
     return () => {

@@ -441,13 +441,40 @@ async def update_subscription_tier(
 	return sub
 
 
+def _plan_changed_elsewhere() -> HTTPException:
+	"""The answer to "Keep <plan>" when that plan is no longer the one billed."""
+	return HTTPException(
+		status_code=status.HTTP_409_CONFLICT,
+		detail="Your plan changed since this page loaded, so nothing was changed. Reload the page to see it.",
+	)
+
+
+def _set_cancel_at_period_end(subscription_id: str | None, cancel: bool) -> None:
+	"""Schedule or undo a subscription's end; a Stripe failure is a 503, not a crash."""
+	try:
+		_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+			subscription_id, cancel_at_period_end=cancel
+		)
+	except _stripe_error_class() as exc:
+		logger.error("Stripe refused cancel_at_period_end=%s on %s: %s", cancel, subscription_id, exc)
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail=_BILLING_UNREACHABLE,
+		) from exc
+
+
 async def change_subscription_tier(
 	db: AsyncSession,
 	user_id: UUID,
 	tenant_id: UUID,
 	new_tier: str,
+	keep_only: bool = False,
 ) -> BillingSubscription:
 	"""Upgrade or downgrade a plan on the user's request.
+
+	``keep_only`` is the plan page's "Keep <plan>": it only undoes a scheduled
+	switch to Free and refuses when ``new_tier`` is no longer the plan billed,
+	so a page left open while the plan changed elsewhere can't start a charge.
 
 	With Stripe on, a paid plan is only ever granted by Stripe: a user with no
 	subscription goes through checkout, an existing subscription has its Price
@@ -466,6 +493,10 @@ async def change_subscription_tier(
 				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
 				detail="Billing is not configured; plan changes are currently unavailable.",
 			)
+		if keep_only:
+			current = await get_or_create_subscription(db, user_id, tenant_id)
+			if getattr(current.tier, "value", current.tier) != new_tier:
+				raise _plan_changed_elsewhere()
 		return await update_subscription_tier(db, user_id, tenant_id, new_tier)
 
 	if new_tier == "enterprise":
@@ -486,6 +517,8 @@ async def change_subscription_tier(
 		)
 	).scalar_one()
 	if not _has_live_stripe_subscription(sub):
+		if keep_only:
+			raise _plan_changed_elsewhere()
 		if new_tier == "free":
 			return sub
 		raise HTTPException(
@@ -495,9 +528,9 @@ async def change_subscription_tier(
 
 	_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
 	if new_tier == "free":
-		_stripe_module.Subscription.modify(  # type: ignore[union-attr]
-			sub.stripe_subscription_id, cancel_at_period_end=True
-		)
+		if keep_only:
+			raise _plan_changed_elsewhere()
+		_set_cancel_at_period_end(sub.stripe_subscription_id, True)
 		sub.auto_renew = False
 	else:
 		stripe_sub = _as_dict(
@@ -520,14 +553,14 @@ async def change_subscription_tier(
 			# Keeping the plan already billed (undoing a scheduled switch to
 			# Free) only clears the cancellation: the subscription keeps its
 			# own Price, so the plan's current purchase Price doesn't matter.
-			_stripe_module.Subscription.modify(  # type: ignore[union-attr]
-				sub.stripe_subscription_id, cancel_at_period_end=False
-			)
+			_set_cancel_at_period_end(sub.stripe_subscription_id, False)
 			sub.auto_renew = True
 			sub.updated_at = utcnow()
 			await db.commit()
 			await db.refresh(sub)
 			return sub
+		if keep_only:
+			raise _plan_changed_elsewhere()
 		price_id = _require_price_id(new_tier)
 		change: Dict[str, Any] = {
 			"items": [{"id": item_id, "price": price_id}],

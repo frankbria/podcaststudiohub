@@ -116,14 +116,18 @@ async def update_subscription(
 			update_req.at_period_end,
 			only_if_unpaid=update_req.only_if_unpaid,
 		)
-	elif update_req.action in ("upgrade", "downgrade"):
+	elif update_req.action in ("upgrade", "downgrade", "keep"):
 		if not update_req.tier:
 			raise HTTPException(
 				status_code=status.HTTP_400_BAD_REQUEST,
-				detail="tier is required for upgrade/downgrade actions",
+				detail="tier is required for upgrade/downgrade/keep actions",
 			)
 		sub = await billing_service.change_subscription_tier(
-			db, current_user.id, current_user.tenant_id, update_req.tier
+			db,
+			current_user.id,
+			current_user.tenant_id,
+			update_req.tier,
+			keep_only=update_req.action == "keep",
 		)
 	else:
 		raise HTTPException(

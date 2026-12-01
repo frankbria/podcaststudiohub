@@ -107,9 +107,10 @@ class CheckoutResponse(BaseModel):
 
 
 class SubscriptionUpdateRequest(BaseModel):
-	"""Request to upgrade, downgrade, or cancel subscription"""
+	"""Request to upgrade, downgrade, keep, or cancel a subscription"""
 
-	action: str = Field(..., pattern="^(upgrade|downgrade|cancel)$")
+	# "keep" undoes a scheduled switch to Free and never changes the plan.
+	action: str = Field(..., pattern="^(upgrade|downgrade|keep|cancel)$")
 	tier: Optional[str] = Field(None, pattern="^(free|creator|pro|enterprise)$")
 	at_period_end: bool = True
 	# Cancel only while Stripe still shows the subscription unpaid.

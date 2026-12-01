@@ -214,6 +214,20 @@ async def test_downgrade_subscription_to_free(client):
 
 
 @pytest.mark.asyncio
+async def test_keep_only_keeps_the_plan_already_held(client):
+	"""keep never changes the plan: it refuses a plan other than the current one."""
+	headers = await register_and_login(client)
+	await client.patch("/billing/subscription", headers=headers, json={"action": "upgrade", "tier": "creator"})
+
+	refused = await client.patch("/billing/subscription", headers=headers, json={"action": "keep", "tier": "pro"})
+	assert refused.status_code == 409
+
+	kept = await client.patch("/billing/subscription", headers=headers, json={"action": "keep", "tier": "creator"})
+	assert kept.status_code == 200
+	assert kept.json()["tier"] == "creator"
+
+
+@pytest.mark.asyncio
 async def test_cancel_subscription_at_period_end(client):
 	"""Cancel at period end should set auto_renew=False."""
 	headers = await register_and_login(client)

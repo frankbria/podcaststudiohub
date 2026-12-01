@@ -506,21 +506,33 @@ async def change_subscription_tier(
 	return sub
 
 
-def _void_open_invoices(subscription_id: str) -> None:
+def _void_unpaid_invoices(subscription_id: str, latest_invoice: Any) -> None:
 	"""Void what an unpaid subscription still owes, refusing if it was just paid.
 
 	Voiding only succeeds on an unpaid invoice, so it is the step that settles
 	the race with a payment retry: once an invoice is void it can't be charged,
-	and if the charge landed first the void fails and we learn it was paid.
+	and if the charge landed first the void fails and we learn it was paid. The
+	invoice that made the subscription unpaid (its latest when we checked) is
+	voided by id, not only if it is still listed as open, so a payment that
+	lands between the status check and the listing is caught as well.
 	"""
-	invoices = _as_dict(
+	invoice_ids: list[str] = []
+	if isinstance(latest_invoice, dict):
+		if latest_invoice.get("id") and latest_invoice.get("status") not in ("paid", "void"):
+			invoice_ids.append(latest_invoice["id"])
+	elif isinstance(latest_invoice, str):
+		invoice_ids.append(latest_invoice)
+	listed = _as_dict(
 		_stripe_module.Invoice.list(subscription=subscription_id, status="open", limit=100)  # type: ignore[union-attr]
 	)
-	for invoice in invoices.get("data") or []:
+	for invoice in listed.get("data") or []:
+		if invoice.get("id") and invoice["id"] not in invoice_ids:
+			invoice_ids.append(invoice["id"])
+	for invoice_id in invoice_ids:
 		try:
-			_stripe_module.Invoice.void_invoice(invoice["id"])  # type: ignore[union-attr]
+			_stripe_module.Invoice.void_invoice(invoice_id)  # type: ignore[union-attr]
 		except _stripe_error_class():
-			current = _as_dict(_stripe_module.Invoice.retrieve(invoice["id"]))  # type: ignore[union-attr]
+			current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]
 			if current.get("status") == "paid":
 				raise HTTPException(
 					status_code=status.HTTP_409_CONFLICT,
@@ -548,6 +560,13 @@ async def cancel_subscription(
 	the subscription has been paid since the page loaded, so a payment that
 	lands mid-click is never taken and then thrown away.
 	"""
+	if only_if_unpaid and at_period_end:
+		# Ending an unpaid subscription voids what it owes, which can end it in
+		# Stripe at once; it is only ever an immediate cancel.
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="only_if_unpaid requires at_period_end to be false.",
+		)
 	sub = await get_or_create_subscription(db, user_id, tenant_id)
 	live = _has_live_stripe_subscription(sub)
 
@@ -564,14 +583,16 @@ async def cancel_subscription(
 		try:
 			if only_if_unpaid:
 				stripe_sub = _as_dict(
-					_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
+					_stripe_module.Subscription.retrieve(  # type: ignore[union-attr]
+						sub.stripe_subscription_id, expand=["latest_invoice"]
+					)
 				)
 				if stripe_sub.get("status") in _PAID_STATUSES:
 					raise HTTPException(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
 					)
-				_void_open_invoices(sub.stripe_subscription_id)
+				_void_unpaid_invoices(sub.stripe_subscription_id, stripe_sub.get("latest_invoice"))
 			if at_period_end:
 				_stripe_module.Subscription.modify(  # type: ignore[union-attr]
 					sub.stripe_subscription_id, cancel_at_period_end=True

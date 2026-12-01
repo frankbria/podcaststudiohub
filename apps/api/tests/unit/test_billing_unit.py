@@ -1339,6 +1339,43 @@ class TestCancelCallsStripe:
 		bs._stripe_module.Subscription.cancel.assert_not_called()
 
 	@pytest.mark.asyncio
+	async def test_a_payment_that_lands_before_the_invoice_listing_keeps_the_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The retry succeeds after the status check, so the invoice is no longer
+		# listed as open; it is still voided by id, which fails because it's paid.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c9", "sub_c9")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_late", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": []}
+		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("not open")
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "paid"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_late")
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_ending_an_unpaid_subscription_is_only_an_immediate_cancel(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c10", "sub_c10")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=True, only_if_unpaid=True)
+
+		assert exc.value.status_code == 400
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
 	async def test_an_incomplete_subscription_ended_by_the_void_still_cancels_here(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:

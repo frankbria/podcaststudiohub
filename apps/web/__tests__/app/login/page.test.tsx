@@ -42,6 +42,18 @@ describe('LoginPage', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
+  it('opens the plan page for a plan picked before signing up', async () => {
+    window.history.replaceState({}, '', '/login?registered=true&plan=creator')
+    mockSignIn.mockResolvedValue({ ok: true })
+
+    render(<LoginPage />)
+    // The query string is cleared for the banner, but the pick is kept.
+    expect(window.location.search).toBe('')
+    await fillAndSubmit()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?plan=creator'))
+  })
+
   it('redirects to /dashboard on successful sign-in', async () => {
     mockSignIn.mockResolvedValue({ error: null })
 

@@ -6,9 +6,11 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Progress } from "@/components/ui/progress"
 import { extractApiErrorDetail } from "@/lib/api-error"
-import { showErrorToast, showSuccessToast } from "@/lib/toast"
+import { showErrorToast, showSuccessToast, showWarningToast } from "@/lib/toast"
 import {
+  chosenPlanId,
   formatMonthlyPrice,
+  hasLiveSubscription,
   planAction,
   planFeatures,
   type BillingOverview,
@@ -16,6 +18,11 @@ import {
   type PlanAction,
   type PlansResponse,
 } from "@/lib/plans"
+
+// Stripe sends the browser back before its webhook has set the plan, so the
+// page re-reads the plan until it shows the subscription, for up to a minute.
+const CHECKOUT_POLL_MS = 3000
+const CHECKOUT_POLL_ATTEMPTS = 20
 
 // Backend calls go through the same-origin /api/proxy handler, which injects
 // the bearer token server-side from the httpOnly cookie (#212).
@@ -44,6 +51,8 @@ function actionLabel(action: PlanAction, plan: Plan): string {
   switch (action.kind) {
     case "current":
       return "Current plan"
+    case "keep":
+      return `Keep ${plan.name}`
     case "cancel":
       return "Switch to Free"
     case "change":
@@ -80,16 +89,43 @@ function BillingContent() {
   }, [])
 
   // Stripe sends the browser back here; the plan itself changes when Stripe's
-  // webhook arrives, which can lag the redirect by a few seconds.
+  // webhook arrives, which can lag the redirect, so keep re-reading until the
+  // subscription shows.
   const checkout = searchParams.get("checkout")
   useEffect(() => {
-    if (checkout === "success") {
-      showSuccessToast("Payment received. Your plan will update in a moment.")
-      const timer = setTimeout(() => void refresh(), 4000)
-      return () => clearTimeout(timer)
+    if (checkout === "canceled") {
+      showErrorToast("Checkout canceled. Your plan has not changed.")
+      return
     }
-    if (checkout === "canceled") showErrorToast("Checkout canceled. Your plan has not changed.")
-  }, [checkout, refresh])
+    if (checkout !== "success") return
+    showSuccessToast("Payment received. Your plan will update in a moment.")
+    let cancelled = false
+    let attempts = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async () => {
+      attempts += 1
+      const result = await loadBilling()
+      if (cancelled) return
+      if (result) {
+        setData(result)
+        setLoading(false)
+        if (hasLiveSubscription(result.overview)) return
+      }
+      if (attempts >= CHECKOUT_POLL_ATTEMPTS) {
+        showWarningToast("Your plan hasn't updated yet. Reload this page in a minute to see it.")
+        return
+      }
+      timer = setTimeout(() => void poll(), CHECKOUT_POLL_MS)
+    }
+    timer = setTimeout(() => void poll(), CHECKOUT_POLL_MS)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [checkout])
+
+  // A plan picked on the public pricing page before signing up.
+  const picked = chosenPlanId(searchParams.get("plan"))
 
   const choose = async (plan: Plan, action: PlanAction) => {
     if (action.kind === "current") return
@@ -110,10 +146,14 @@ function BillingContent() {
         window.location.assign((body as { checkout_url: string }).checkout_url)
         return
       }
+      // Choosing the current plan again undoes a scheduled switch to Free:
+      // the API's same-plan change clears the cancellation and charges nothing.
       const payload =
         action.kind === "cancel"
           ? { action: "cancel", at_period_end: true }
-          : { action: action.action, tier: action.tier }
+          : action.kind === "keep"
+            ? { action: "upgrade", tier: action.tier }
+            : { action: action.action, tier: action.tier }
       const response = await fetch("/api/proxy/billing/subscription", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -127,7 +167,9 @@ function BillingContent() {
       showSuccessToast(
         action.kind === "cancel"
           ? "Your plan will switch to Free at the end of this billing period."
-          : `You're now on ${plan.name}.`
+          : action.kind === "keep"
+            ? `You'll stay on ${plan.name}.`
+            : `You're now on ${plan.name}.`
       )
       await refresh()
     } catch {
@@ -159,6 +201,7 @@ function BillingContent() {
   const percent = minutes_limit ? Math.min(100, Math.round(((minutes_used + minutes_reserved) / minutes_limit) * 100)) : 0
   const endsOn = !overview.subscription.auto_renew ? formatDate(overview.subscription.renewal_date) : null
   const renewsOn = overview.subscription.auto_renew ? formatDate(overview.subscription.renewal_date) : null
+  const pickedPlan = catalog.plans.find((p) => p.id === picked && p.id !== overview.subscription.tier)
 
   return (
     <main id="main-content" className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
@@ -192,12 +235,21 @@ function BillingContent() {
         )}
       </Card>
 
+      {pickedPlan && (
+        <p role="status" className="text-sm text-foreground">
+          You picked {pickedPlan.name}. Choose it below to continue.
+        </p>
+      )}
+
       <div className="grid gap-6 md:grid-cols-3">
         {catalog.plans.map((plan) => {
           const action = planAction(overview, catalog.plans, plan)
           const pendingFree = action.kind === "cancel" && endsOn !== null
           return (
-            <Card key={plan.id} className="flex flex-col">
+            <Card
+              key={plan.id}
+              className={`flex flex-col${pickedPlan?.id === plan.id ? " ring-2 ring-primary" : ""}`}
+            >
               <CardHeader>
                 <CardTitle>{plan.name}</CardTitle>
                 <CardDescription className="text-xl font-semibold text-foreground">

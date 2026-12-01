@@ -1,0 +1,141 @@
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import BillingPage from '@/app/(auth)/billing/page'
+
+let mockSearch = ''
+
+jest.mock('next/navigation', () => ({
+  useSearchParams: () => new URLSearchParams(mockSearch),
+}))
+
+jest.mock('@/lib/toast', () => ({
+  showSuccessToast: jest.fn(),
+  showErrorToast: jest.fn(),
+  showWarningToast: jest.fn(),
+}))
+
+const { showWarningToast } = jest.requireMock('@/lib/toast')
+
+const catalog = {
+  plans: [
+    { id: 'free', name: 'Free', price_monthly: 0, minutes_per_month: 20, premium_voices: false, storage_gb: 1 },
+    { id: 'creator', name: 'Creator', price_monthly: 25, minutes_per_month: 200, premium_voices: true, storage_gb: 10 },
+    { id: 'pro', name: 'Pro', price_monthly: 49, minutes_per_month: 500, premium_voices: true, storage_gb: 50 },
+  ],
+  premium_minute_multiplier: 4,
+}
+
+function overview(tier: string, subscriptionId: string | null, autoRenew = true) {
+  return {
+    subscription: {
+      tier,
+      status: 'active',
+      renewal_date: '2027-01-01T00:00:00Z',
+      auto_renew: autoRenew,
+      stripe_subscription_id: subscriptionId,
+    },
+    usage: { minutes_used: 5, minutes_reserved: 0, minutes_limit: 20 },
+    features: {},
+  }
+}
+
+function json(body: unknown, ok = true) {
+  return Promise.resolve({ ok, json: async () => body })
+}
+
+/** Answers GET /billing/plans with the catalog and GET /billing/subscription with each overview in turn. */
+function mockApi(overviews: ReturnType<typeof overview>[]) {
+  let call = 0
+  const fetchMock = jest.fn((url: string, init?: RequestInit) => {
+    if (url.endsWith('/billing/plans')) return json(catalog)
+    if (url.endsWith('/billing/subscription') && (!init || !init.method)) {
+      const next = overviews[Math.min(call, overviews.length - 1)]
+      call += 1
+      return json(next)
+    }
+    return json({})
+  })
+  global.fetch = fetchMock as unknown as typeof fetch
+  return fetchMock
+}
+
+describe('BillingPage', () => {
+  beforeEach(() => {
+    jest.clearAllMocks()
+    mockSearch = ''
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  it('keeps reading the plan after checkout until the subscription shows', async () => {
+    jest.useFakeTimers()
+    mockSearch = 'checkout=success'
+    // The webhook lands on the third read after the redirect.
+    mockApi([overview('free', null), overview('free', null), overview('free', null), overview('pro', 'sub_1')])
+
+    render(<BillingPage />)
+    await screen.findByText(/You're on Free/)
+
+    for (let i = 0; i < 3; i++) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(3000)
+      })
+    }
+
+    await waitFor(() => expect(screen.getByText(/You're on Pro/)).toBeInTheDocument())
+    const subscriptionReads = (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
+      String(url).endsWith('/billing/subscription')
+    ).length
+
+    // Once the plan shows, no more reads.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(30000)
+    })
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter(([url]) => String(url).endsWith('/billing/subscription')).length
+    ).toBe(subscriptionReads)
+    expect(showWarningToast).not.toHaveBeenCalled()
+  })
+
+  it('says so when the plan still has not updated after a minute', async () => {
+    jest.useFakeTimers()
+    mockSearch = 'checkout=success'
+    mockApi([overview('free', null)])
+
+    render(<BillingPage />)
+    await screen.findByText(/You're on Free/)
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(61000)
+    })
+
+    expect(showWarningToast).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers to keep a plan that is scheduled to switch to Free', async () => {
+    const fetchMock = mockApi([overview('pro', 'sub_1', false), overview('pro', 'sub_1', true)])
+
+    render(<BillingPage />)
+    const keep = await screen.findByRole('button', { name: 'Keep Pro' })
+    await userEvent.click(keep)
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/proxy/billing/subscription',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'upgrade', tier: 'pro' }) })
+      )
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Current plan' })).toBeInTheDocument())
+  })
+
+  it('points out the plan picked before signing up', async () => {
+    mockSearch = 'plan=creator'
+    mockApi([overview('free', null)])
+
+    render(<BillingPage />)
+
+    expect(await screen.findByText('You picked Creator. Choose it below to continue.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Choose Creator' })).toBeEnabled()
+  })
+})

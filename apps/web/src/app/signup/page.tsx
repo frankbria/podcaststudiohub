@@ -2,15 +2,18 @@
 
 import { useState } from "react"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useRouter, useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { extractApiErrorDetail } from "@/lib/api-error"
+import { chosenPlanId } from "@/lib/plans"
 
 export default function SignupPage() {
   const router = useRouter()
+  // A paid plan picked on the pricing page; it's carried on to sign-in.
+  const plan = chosenPlanId(useSearchParams().get("plan"))
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [fullName, setFullName] = useState("")
@@ -38,7 +41,7 @@ export default function SignupPage() {
 
       // Registration successful, reset loading then redirect to login
       setLoading(false)
-      router.push("/login?registered=true")
+      router.push(plan ? `/login?registered=true&plan=${plan}` : "/login?registered=true")
       return
     } catch {
       setError("An error occurred. Please try again.")

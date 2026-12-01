@@ -926,6 +926,26 @@ class TestChangeSubscriptionTier:
 		assert sub.auto_renew is False
 		assert sub.tier == "pro"  # paid through the period; the webhook ends it
 
+	@pytest.mark.asyncio
+	async def test_choosing_the_same_plan_again_keeps_it_after_a_scheduled_switch_to_free(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The plan page's "Keep Pro" button relies on this (PR #748).
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_keep", "sub_keep", "pro")
+		await bs.change_subscription_tier(test_db, user_id, tenant_id, "free")
+		bs._stripe_module.Subscription.modify.reset_mock()
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
+		kwargs = bs._stripe_module.Subscription.modify.call_args.kwargs
+		assert kwargs["cancel_at_period_end"] is False
+		assert kwargs["items"] == [{"id": "si_1", "price": "price_pro_test"}]
+		# Same price: nothing is invoiced now.
+		assert kwargs["proration_behavior"] == "create_prorations"
+		assert sub.auto_renew is True
+		assert sub.tier == "pro"
+
 
 class TestRoundFourGuards:
 	"""Third-party review, round 4 (PR #746)."""

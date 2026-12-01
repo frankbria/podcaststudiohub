@@ -1,4 +1,12 @@
-import { formatMonthlyPrice, planAction, planFeatures, providerAllowed, type BillingOverview, type Plan } from "@/lib/plans"
+import {
+  chosenPlanId,
+  formatMonthlyPrice,
+  hasLiveSubscription,
+  planAction, planFeatures,
+  providerAllowed,
+  type BillingOverview,
+  type Plan,
+} from "@/lib/plans"
 
 const plans: Plan[] = [
   { id: "free", name: "Free", price_monthly: 0, minutes_per_month: 20, premium_voices: false, storage_gb: 1 },
@@ -7,9 +15,20 @@ const plans: Plan[] = [
 ]
 const [free, creator, pro] = plans
 
-function overview(tier: string, subscriptionId: string | null, providers?: string[] | "all"): BillingOverview {
+function overview(
+  tier: string,
+  subscriptionId: string | null,
+  providers?: string[] | "all",
+  extra: { status?: string; auto_renew?: boolean } = {}
+): BillingOverview {
   return {
-    subscription: { tier, status: "active", renewal_date: null, auto_renew: true, stripe_subscription_id: subscriptionId },
+    subscription: {
+      tier,
+      status: extra.status ?? "active",
+      renewal_date: null,
+      auto_renew: extra.auto_renew ?? true,
+      stripe_subscription_id: subscriptionId,
+    },
     usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
     features: providers === undefined ? {} : { tts_providers: providers },
   }
@@ -51,6 +70,36 @@ describe("planAction", () => {
 
   it("uses checkout when a paid tier has no Stripe subscription", () => {
     expect(planAction(overview("creator", null), plans, pro)).toEqual({ kind: "checkout", tier: "pro" })
+  })
+})
+
+describe("planAction around Stripe's own state", () => {
+  it("changes an unpaid subscription in place rather than sending it to checkout", () => {
+    // The API refuses a second checkout (409) while any subscription but a
+    // canceled one exists; a change gets its "settle the invoice" answer.
+    const unpaid = overview("free", "sub_1", undefined, { status: "past_due" })
+    expect(hasLiveSubscription(unpaid)).toBe(true)
+    expect(planAction(unpaid, plans, pro)).toEqual({ kind: "change", tier: "pro", action: "upgrade" })
+  })
+
+  it("sends a canceled subscription back through checkout", () => {
+    const ended = overview("free", "sub_1", undefined, { status: "canceled" })
+    expect(hasLiveSubscription(ended)).toBe(false)
+    expect(planAction(ended, plans, creator)).toEqual({ kind: "checkout", tier: "creator" })
+  })
+
+  it("offers to keep a paid plan that is scheduled to switch to Free", () => {
+    const leaving = overview("pro", "sub_1", undefined, { auto_renew: false })
+    expect(planAction(leaving, plans, pro)).toEqual({ kind: "keep", tier: "pro" })
+  })
+})
+
+describe("chosenPlanId", () => {
+  it("accepts a plan id and rejects anything else", () => {
+    expect(chosenPlanId("pro")).toBe("pro")
+    expect(chosenPlanId(null)).toBeNull()
+    expect(chosenPlanId("//evil.example")).toBeNull()
+    expect(chosenPlanId("Pro")).toBeNull()
   })
 })
 

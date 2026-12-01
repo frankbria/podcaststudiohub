@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { chosenPlanId } from "@/lib/plans"
 
 export default function LoginPage() {
   const router = useRouter()
@@ -29,6 +30,13 @@ export default function LoginPage() {
   if (!registered && searchParams.get("registered") === "true") {
     setRegistered(true)
   }
+  // A paid plan picked on the pricing page, latched the same way so clearing
+  // the query string doesn't drop it; sign-in then opens the plan page.
+  const [plan, setPlan] = useState<string | null>(null)
+  const planParam = chosenPlanId(searchParams.get("plan"))
+  if (planParam !== null && plan !== planParam) {
+    setPlan(planParam)
+  }
   useEffect(() => {
     if (registered) window.history.replaceState({}, "", window.location.pathname)
   }, [registered])
@@ -48,7 +56,7 @@ export default function LoginPage() {
       if (result?.error) {
         setError("Invalid email or password")
       } else {
-        router.push("/dashboard")
+        router.push(plan ? `/billing?plan=${plan}` : "/dashboard")
       }
     } catch {
       setError("An error occurred. Please try again.")

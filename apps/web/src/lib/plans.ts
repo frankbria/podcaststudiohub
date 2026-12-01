@@ -66,8 +66,25 @@ export function providerAllowed(overview: BillingOverview | null, provider: stri
   return allowed.includes(provider)
 }
 
+/**
+ * True when the account holds a Stripe subscription the API still counts as
+ * live (any status but canceled). It mirrors the API's own test, so the page
+ * never sends someone with an unpaid or paused subscription to Checkout,
+ * which the API refuses with 409; a plan change there gets the API's
+ * "settle the unpaid invoice" answer instead.
+ */
+export function hasLiveSubscription(overview: BillingOverview): boolean {
+  return overview.subscription.stripe_subscription_id !== null && overview.subscription.status !== "canceled"
+}
+
+/** A plan id carried in a URL (?plan=pro), or null when it isn't one. */
+export function chosenPlanId(value: string | null): string | null {
+  return value !== null && /^[a-z]{1,32}$/.test(value) ? value : null
+}
+
 export type PlanAction =
   | { kind: "current" }
+  | { kind: "keep"; tier: string }
   | { kind: "checkout"; tier: string }
   | { kind: "change"; tier: string; action: "upgrade" | "downgrade" }
   | { kind: "cancel" }
@@ -75,14 +92,18 @@ export type PlanAction =
 /**
  * What choosing `target` does for someone on `overview`'s plan, mirroring the
  * API: a first paid plan goes through Stripe Checkout; a change between paid
- * plans is a PATCH; moving to Free cancels at the end of the period.
+ * plans is a PATCH; moving to Free cancels at the end of the period, and
+ * choosing the current paid plan again before then keeps it.
  */
 export function planAction(overview: BillingOverview, plans: Plan[], target: Plan): PlanAction {
   const current = overview.subscription.tier
-  if (current === target.id) return { kind: "current" }
-  const hasPaidSubscription = overview.subscription.stripe_subscription_id !== null && current !== "free"
+  const live = hasLiveSubscription(overview)
+  if (current === target.id) {
+    const switchingToFree = live && !overview.subscription.auto_renew && target.price_monthly > 0
+    return switchingToFree ? { kind: "keep", tier: target.id } : { kind: "current" }
+  }
   if (target.price_monthly === 0) return { kind: "cancel" }
-  if (!hasPaidSubscription) return { kind: "checkout", tier: target.id }
+  if (!live) return { kind: "checkout", tier: target.id }
   const currentPrice = plans.find((p) => p.id === current)?.price_monthly ?? 0
   return {
     kind: "change",

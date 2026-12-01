@@ -70,7 +70,10 @@ export default async function PricingPage() {
                   </CardContent>
                   <CardFooter>
                     <Button asChild className="w-full" variant={plan.price_monthly === 0 ? "outline" : "default"}>
-                      <Link href="/signup">{plan.price_monthly === 0 ? "Start free" : `Get ${plan.name}`}</Link>
+                      {/* A paid pick rides along through signup and sign-in to the plan page. */}
+                      <Link href={plan.price_monthly === 0 ? "/signup" : `/signup?plan=${plan.id}`}>
+                        {plan.price_monthly === 0 ? "Start free" : `Get ${plan.name}`}
+                      </Link>
                     </Button>
                   </CardFooter>
                 </Card>

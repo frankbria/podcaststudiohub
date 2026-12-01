@@ -106,8 +106,8 @@ export type PlanAction =
  * choosing the current paid plan again before then keeps it. An account
  * already moved to Free while Stripe still holds its unpaid subscription can
  * end that subscription now, since it grants nothing. One on Free whose
- * subscription Stripe shows as paid (its price maps to no plan here) can only
- * stop it renewing: the API refuses to end a paid subscription at once.
+ * subscription Stripe shows as active first stops it renewing, then can try
+ * to end it now, which the API allows only if it turns out unpaid.
  */
 export function planAction(overview: BillingOverview, plans: Plan[], target: Plan): PlanAction {
   const current = overview.subscription.tier
@@ -115,7 +115,11 @@ export function planAction(overview: BillingOverview, plans: Plan[], target: Pla
   if (current === target.id) {
     if (target.price_monthly === 0 && live) {
       if (!PAID_STATUSES.includes(overview.subscription.status)) return { kind: "end" }
-      return overview.subscription.auto_renew ? { kind: "stop" } : { kind: "current" }
+      // Once renewal is off, ending it now is still offered: Stripe also
+      // shows "active" for a subscription whose unpaid invoice was voided
+      // and whose cancel then failed, and the API refuses (409) to end one
+      // that is really paid.
+      return overview.subscription.auto_renew ? { kind: "stop" } : { kind: "end" }
     }
     const switchingToFree = live && !overview.subscription.auto_renew && target.price_monthly > 0
     return switchingToFree ? { kind: "keep", tier: target.id } : { kind: "current" }

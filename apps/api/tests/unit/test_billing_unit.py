@@ -1833,6 +1833,42 @@ class TestPr748RoundTwentyOneGuards:
 		bs._stripe_module.Subscription.cancel.assert_called_once()
 
 
+class TestPr748RoundTwentyTwoGuards:
+	"""Third-party review, round 22 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_payment_landing_during_the_cancel_is_flagged_for_a_person(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+	) -> None:
+		# Stripe has no cancel-if-unpaid: a payment made by hand after the last
+		# check can't be stopped, so it is logged for someone to settle.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r22a", "sub_r22a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.side_effect = [
+			{"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]},
+			{"data": [{"id": "in_latest", "status": "open"}, {"id": "in_older", "status": "open"}]},
+			{
+				"data": [
+					{"id": "in_latest", "status": "void"},
+					{"id": "in_older", "status": "paid", "amount_paid": 2500},
+				]
+			},
+		]
+		bs._stripe_module.Invoice.modify.return_value = {"id": "in_older", "status": "open"}
+
+		with caplog.at_level("ERROR"):
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Subscription.cancel.assert_called_once()
+		assert any("in_older" in r.getMessage() and r.levelname == "ERROR" for r in caplog.records)
+		# The paid invoice isn't voided; only the latest was, before the cancel.
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
+
+
 class TestRoundTenGuards:
 	"""Third-party review, round 10 (PR #748)."""
 

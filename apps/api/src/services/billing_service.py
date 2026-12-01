@@ -850,22 +850,32 @@ def _release_held_draft(invoice_id: str, user_id: UUID) -> None:
 		)
 
 
-def _void_leftover_invoices(subscription_id: str, user_id: UUID) -> None:
+def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Set[str]) -> None:
 	"""After the cancel, void older invoices the ended subscription still lists as open.
 
 	Best effort. Cancelling already stops Stripe from collecting them, so one
 	that can't be voided now is left open and logged, never a reason to undo
 	or fail a cancel that has happened.
+
+	Stripe has no cancel-if-unpaid, and nothing stops a customer paying an
+	invoice by hand on its hosted page, so a payment can still land in the one
+	request between the last check and the cancel. ``paid_before`` is what the
+	last check saw paid; an invoice paid since then is logged as an error for
+	a person to settle in Stripe (refund it, or restore the plan).
 	"""
 	try:
-		listed = _as_dict(
-			_stripe_module.Invoice.list(subscription=subscription_id, status="open", limit=100)  # type: ignore[union-attr]
-		)
+		invoices = _list_invoices(subscription_id)
 	except _stripe_error_class() as exc:
-		logger.warning("Listing open invoices of ended subscription for user %s failed: %s", user_id, exc)
+		logger.warning("Listing invoices of ended subscription for user %s failed: %s", user_id, exc)
 		return
-	for invoice in listed.get("data") or []:
-		if not invoice.get("id"):
+	for invoice_id in sorted(_paid_invoice_ids(invoices) - paid_before):
+		logger.error(
+			"Invoice %s of subscription %s for user %s was paid while the unpaid subscription "
+			"was being ended; refund it or restore the plan in Stripe",
+			invoice_id, subscription_id, user_id,
+		)
+	for invoice in invoices:
+		if invoice.get("status") != "open" or not invoice.get("id"):
 			continue
 		try:
 			_stripe_module.Invoice.void_invoice(invoice["id"])  # type: ignore[union-attr]
@@ -984,6 +994,8 @@ async def cancel_subscription(
 		# back on if the subscription ends up staying.
 		paused_ids: list[str] = []
 		latest_void = False
+		# Invoices paid as of the last check before the cancel.
+		paid_at_check: Set[str] = set()
 		try:
 			if only_if_unpaid:
 				# Epoch seconds, as Stripe's timestamps are.
@@ -1046,7 +1058,8 @@ async def cancel_subscription(
 					# off: a refusal here leaves every invoice as it was (the
 					# paused ones are released). Any invoice paid now that
 					# wasn't in the first read is a payment made meanwhile.
-					if _paid_invoice_ids(_list_invoices(sub.stripe_subscription_id)) - paid_before:
+					paid_at_check = _paid_invoice_ids(_list_invoices(sub.stripe_subscription_id))
+					if paid_at_check - paid_before:
 						raise HTTPException(
 							status_code=status.HTTP_409_CONFLICT,
 							detail=_PAID_SINCE_LOADED,
@@ -1095,7 +1108,7 @@ async def cancel_subscription(
 						)
 					raise
 				if only_if_unpaid:
-					_void_leftover_invoices(sub.stripe_subscription_id, user_id)
+					_void_leftover_invoices(sub.stripe_subscription_id, user_id, paid_at_check)
 		except _stripe_error_class() as exc:
 			logger.warning("Cancelling subscription for user %s failed in Stripe: %s", user_id, exc)
 			raise HTTPException(

@@ -726,6 +726,24 @@ class TestPriceMatchesCatalog:
 
 		assert exc.value.status_code == 503
 
+	def test_the_key_is_set_before_the_price_is_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		# Checkout checks the Price before setting the key for its own calls; on
+		# a fresh worker the SDK global is still empty.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.api_key = None
+		seen: list[object] = []
+
+		def retrieve(price_id: str) -> dict:
+			seen.append(bs._stripe_module.api_key)
+			return _catalog_price(price_id)
+
+		bs._stripe_module.Price.retrieve.side_effect = retrieve
+
+		bs._require_price_id("pro")
+
+		assert seen == [bs._get_stripe_key()]
+		assert seen[0]
+
 	def test_a_stripe_error_reading_the_price_is_retryable(self, monkeypatch: pytest.MonkeyPatch) -> None:
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		bs._stripe_module.Price.retrieve.side_effect = bs._stripe_module.error.StripeError("timeout")

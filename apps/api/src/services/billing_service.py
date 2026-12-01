@@ -128,6 +128,9 @@ def _price_matches_catalog(tier: str, price_id: str) -> bool:
 	"""
 	if price_id in _CONFIRMED_PRICE_IDS:
 		return True
+	# Callers may check the Price before they set the key for their own calls,
+	# and on a fresh worker nothing else has set the SDK's global key yet.
+	_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
 	price = _as_dict(_stripe_module.Price.retrieve(price_id))  # type: ignore[union-attr]
 	expected_cents = int(round(float(PRICING_TIERS[tier]["price_monthly"]) * 100))
 	recurring = price.get("recurring") or {}

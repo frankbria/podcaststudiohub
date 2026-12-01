@@ -243,12 +243,35 @@ def test_openai_api_error_becomes_a_provider_error(workdir):
 
 def test_turn_order_survives_concurrent_synthesis(workdir, _fake_pydub):
     """Concurrency is the whole point of the rewrite, and turn order is the one
-    thing it must not disturb — a raced episode is unlistenable."""
+    thing it must not disturb — a raced episode is unlistenable.
+
+    Each turn's audio is keyed to that turn's text, and the calls are made to
+    finish in reverse script order, so this passes only if the backend joins
+    audio in script order rather than in the order calls complete. (Handing
+    out audio in call order instead raced the thread pool: a correct backend
+    failed about one run in five.)"""
+    import threading
+
+    texts = [turn.text for turn in SCRIPT.turns]
+    blob_by_text = dict(zip(texts, [b"A", b"B", b"C", b"D"]))
+    finished = {text: threading.Event() for text in texts}
+    completion_order = []
+
+    def speak(*, input, **_):
+        position = texts.index(input)
+        if position + 1 < len(texts):
+            # Wait for the next turn to finish first. The timeout turns a pool
+            # that does not run all four at once into a failure, not a hang.
+            assert finished[texts[position + 1]].wait(timeout=5), (
+                "turns were not synthesised concurrently"
+            )
+        completion_order.append(input)
+        finished[input].set()
+        return MagicMock(content=blob_by_text[input])
+
     client = MagicMock()
-    per_turn = [b"A", b"B", b"C", b"D"]
     client.audio.speech.create = create_autospec(
-        _real_openai_speech_create(),
-        side_effect=[MagicMock(content=blob) for blob in per_turn],
+        _real_openai_speech_create(), side_effect=speak
     )
 
     with patch.object(settings, "ENGINE_TTS_MAX_CONCURRENCY", 4), patch(
@@ -256,8 +279,9 @@ def test_turn_order_survives_concurrent_synthesis(workdir, _fake_pydub):
     ):
         synthesise("openai", SCRIPT, OPENAI_CONFIG, workdir)
 
+    assert completion_order == texts[::-1]
     decoded = [c.args[0].read() for c in _fake_pydub.from_file.call_args_list]
-    assert decoded == per_turn
+    assert decoded == [b"A", b"B", b"C", b"D"]
 
 
 def test_concurrency_is_bounded_by_the_setting(workdir):

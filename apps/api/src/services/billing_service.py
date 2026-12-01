@@ -145,6 +145,8 @@ def _price_matches_catalog(tier: str, price_id: str) -> bool:
 		# quantity 1 for it), so only a licensed, per-unit Price matches.
 		and recurring.get("usage_type", "licensed") == "licensed"
 		and price.get("billing_scheme", "per_unit") == "per_unit"
+		# A quantity transform (say, divide by 2) bills quantity 1 as something else.
+		and not price.get("transform_quantity")
 	)
 	if matches:
 		_CONFIRMED_PRICE_IDS.add((tier, price_id))
@@ -498,7 +500,6 @@ async def change_subscription_tier(
 		)
 		sub.auto_renew = False
 	else:
-		price_id = _require_price_id(new_tier)
 		stripe_sub = _as_dict(
 			_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
 		)
@@ -515,6 +516,19 @@ async def change_subscription_tier(
 		# webhook lands: a change it already made must not turn an upgrade
 		# into an unpaid "downgrade".
 		current_tier = tier_for_price_id((item.get("price") or {}).get("id")) or sub.tier
+		if new_tier == getattr(current_tier, "value", current_tier):
+			# Keeping the plan already billed (undoing a scheduled switch to
+			# Free) only clears the cancellation: the subscription keeps its
+			# own Price, so the plan's current purchase Price doesn't matter.
+			_stripe_module.Subscription.modify(  # type: ignore[union-attr]
+				sub.stripe_subscription_id, cancel_at_period_end=False
+			)
+			sub.auto_renew = True
+			sub.updated_at = utcnow()
+			await db.commit()
+			await db.refresh(sub)
+			return sub
+		price_id = _require_price_id(new_tier)
 		change: Dict[str, Any] = {
 			"items": [{"id": item_id, "price": price_id}],
 			"cancel_at_period_end": False,
@@ -833,6 +847,20 @@ async def process_webhook(
 	return {"status": "processed", "event_type": event_type}
 
 
+def _latest_invoice_voided(subscription_obj: Dict[str, Any]) -> bool:
+	"""True when the subscription's latest invoice was voided rather than paid.
+
+	A read failure propagates, so the webhook fails and Stripe retries it.
+	"""
+	latest = subscription_obj.get("latest_invoice")
+	if isinstance(latest, dict):
+		return latest.get("status") == "void"
+	if not isinstance(latest, str) or not latest:
+		return False
+	invoice = _as_dict(_stripe_module.Invoice.retrieve(latest))  # type: ignore[union-attr]
+	return invoice.get("status") == "void"
+
+
 def _latest_subscription(subscription_obj: Dict[str, Any]) -> Dict[str, Any]:
 	"""Stripe's current state of the subscription an event is about.
 
@@ -980,7 +1008,18 @@ async def _handle_subscription_updated(
 		sub.tier = SubscriptionTier.FREE
 		sub.price_monthly = None
 	elif stripe_status in _PLAN_GRANTING_STATUSES:
-		if tier is not None:
+		if tier is not None and _tier_rank(tier) > _tier_rank(sub.tier) and _latest_invoice_voided(subscription_obj):
+			# Voiding a past-due subscription's invoice can turn it active in
+			# Stripe without any payment (ending an unpaid subscription voids
+			# before it cancels, and the cancel can fail). Nothing was paid,
+			# so the higher plan is not granted.
+			logger.warning(
+				"Stripe subscription %s is %s on a voided invoice; not granting the %s plan",
+				stripe_sub_id,
+				stripe_status,
+				tier,
+			)
+		elif tier is not None:
 			sub.tier = tier
 			amount = price.get("unit_amount")
 			if amount is not None:

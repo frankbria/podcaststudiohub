@@ -715,6 +715,7 @@ class TestPriceMatchesCatalog:
 			{"recurring": {"interval": "year", "interval_count": 1}},
 			{"recurring": {"interval": "month", "interval_count": 1, "usage_type": "metered"}},
 			{"billing_scheme": "tiered"},
+			{"transform_quantity": {"divide_by": 2, "round": "down"}},
 			{"active": False},
 		],
 	)
@@ -1031,11 +1032,25 @@ class TestChangeSubscriptionTier:
 
 		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
 
-		kwargs = bs._stripe_module.Subscription.modify.call_args.kwargs
-		assert kwargs["cancel_at_period_end"] is False
-		assert kwargs["items"] == [{"id": "si_1", "price": "price_pro_test"}]
-		# Same price: nothing is invoiced now.
-		assert kwargs["proration_behavior"] == "create_prorations"
+		# Only the scheduled cancellation is cleared; the Price and billing stay.
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_keep", cancel_at_period_end=False)
+		bs._stripe_module.Price.retrieve.assert_not_called()
+		assert sub.auto_renew is True
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_keeping_a_plan_does_not_need_its_purchase_price(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The Pro Price was archived or unset after the subscriber scheduled the switch.
+		from src.config import settings
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_keep2", "sub_keep2", "pro")
+		await bs.change_subscription_tier(test_db, user_id, tenant_id, "free")
+		monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", None, raising=False)
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "pro")
+
 		assert sub.auto_renew is True
 		assert sub.tier == "pro"
 
@@ -1647,6 +1662,56 @@ class TestRoundSevenCancelGuards:
 		bs._stripe_module.Invoice.void_invoice.assert_not_called()
 		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_pause")
 		assert sub.status == "canceled"
+
+
+class TestRoundNineGuards:
+	"""Third-party review, round 9 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_subscription_made_active_by_a_void_grants_no_paid_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# Ending an unpaid subscription voided its invoice, Stripe turned it
+		# active, and the cancel failed: the webhook must not grant Pro unpaid.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_v1", "sub_v1", tier=None)
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "void"}
+
+		await bs._handle_subscription_updated(
+			test_db,
+			{
+				"id": "sub_v1",
+				"customer": "cus_v1",
+				"status": "active",
+				"latest_invoice": "in_voided",
+				"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test", "unit_amount": 4900}}]},
+			},
+		)
+
+		sub = await bs.get_subscription(test_db, user_id)
+		assert sub.tier == "free"
+
+	@pytest.mark.asyncio
+	async def test_a_paid_latest_invoice_grants_the_plan(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_v2", "sub_v2", tier=None)
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "paid"}
+
+		await bs._handle_subscription_updated(
+			test_db,
+			{
+				"id": "sub_v2",
+				"customer": "cus_v2",
+				"status": "active",
+				"latest_invoice": "in_paid",
+				"items": {"data": [{"id": "si_1", "price": {"id": "price_pro_test", "unit_amount": 4900}}]},
+			},
+		)
+
+		sub = await bs.get_subscription(test_db, user_id)
+		assert sub.tier == "pro"
 
 
 class TestCancelWithoutStripe:

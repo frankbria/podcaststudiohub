@@ -242,6 +242,20 @@ async def test_cancel_subscription_at_period_end(client):
 
 
 @pytest.mark.asyncio
+async def test_cancel_naming_another_subscription_is_refused(client):
+	"""A page that showed a different Stripe subscription can't cancel this one."""
+	headers = await register_and_login(client)
+	response = await client.patch(
+		"/billing/subscription",
+		headers=headers,
+		json={"action": "cancel", "at_period_end": True, "subscription_id": "sub_from_an_old_page"},
+	)
+	assert response.status_code == 409
+	overview = await client.get("/billing/subscription", headers=headers)
+	assert overview.json()["subscription"]["auto_renew"] is True
+
+
+@pytest.mark.asyncio
 async def test_cancel_subscription_immediately(client):
 	"""Immediate cancel should set status to canceled."""
 	headers = await register_and_login(client)

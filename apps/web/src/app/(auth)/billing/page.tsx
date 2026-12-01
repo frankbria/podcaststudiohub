@@ -202,11 +202,15 @@ function BillingContent() {
       // "keep" clears the cancellation, charges nothing, and is refused if
       // the plan changed elsewhere since this page loaded.
       // An unpaid subscription on Free ends now: it grants nothing to run out.
+      // A cancel names the subscription this page shows, so it is refused if
+      // that subscription was replaced elsewhere since the page loaded.
+      const shownSubscription = data?.overview.subscription.stripe_subscription_id
+      const subscriptionRef = shownSubscription ? { subscription_id: shownSubscription } : {}
       const payload =
         action.kind === "end"
-          ? { action: "cancel", at_period_end: false, only_if_unpaid: true }
+          ? { action: "cancel", at_period_end: false, only_if_unpaid: true, ...subscriptionRef }
           : action.kind === "cancel"
-          ? { action: "cancel", at_period_end: true }
+          ? { action: "cancel", at_period_end: true, ...subscriptionRef }
           : action.kind === "keep"
             ? { action: "keep", tier: action.tier }
             : { action: action.action, tier: action.tier }

@@ -115,6 +115,9 @@ class SubscriptionUpdateRequest(BaseModel):
 	at_period_end: bool = True
 	# Cancel only while Stripe still shows the subscription unpaid.
 	only_if_unpaid: bool = False
+	# The Stripe subscription the page showed; a cancel is refused when the
+	# account's subscription has since been replaced by another.
+	subscription_id: Optional[str] = Field(None, max_length=255)
 
 
 # ---------------------------------------------------------------------------

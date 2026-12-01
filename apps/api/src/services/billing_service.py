@@ -442,7 +442,7 @@ async def update_subscription_tier(
 
 
 def _plan_changed_elsewhere() -> HTTPException:
-	"""The answer to "Keep <plan>" when that plan is no longer the one billed."""
+	"""The answer when the plan or subscription a page acted on is no longer the current one."""
 	return HTTPException(
 		status_code=status.HTTP_409_CONFLICT,
 		detail="Your plan changed since this page loaded, so nothing was changed. Reload the page to see it.",
@@ -537,7 +537,10 @@ async def change_subscription_tier(
 			stripe_sub = _as_dict(
 				_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
 			)
-			latest_voided = _latest_invoice_voided(stripe_sub)
+			# A void latest invoice only matters when nothing has paid for the
+			# current period: an adjustment invoice voided on a paid-up
+			# subscription doesn't make it unpaid.
+			latest_voided = _latest_invoice_voided(stripe_sub) and not _period_paid(stripe_sub)
 		except _stripe_error_class() as exc:
 			logger.warning("Reading subscription for user %s failed in Stripe: %s", user_id, exc)
 			raise HTTPException(
@@ -817,8 +820,13 @@ async def cancel_subscription(
 	tenant_id: UUID,
 	at_period_end: bool = True,
 	only_if_unpaid: bool = False,
+	expected_subscription_id: Optional[str] = None,
 ) -> BillingSubscription:
 	"""Cancel subscription, in Stripe first when there is a Stripe subscription.
+
+	``expected_subscription_id`` is the Stripe subscription the page showed:
+	when the account's subscription has been replaced since, the cancel is
+	refused, so a page left open can't schedule the new plan's end.
 
 	``only_if_unpaid`` is the billing page's "end my unpaid subscription": it
 	rechecks Stripe and refuses when the subscription has been paid since the
@@ -845,6 +853,8 @@ async def cancel_subscription(
 			.execution_options(populate_existing=True)
 		)
 	).scalar_one()
+	if expected_subscription_id is not None and expected_subscription_id != sub.stripe_subscription_id:
+		raise _plan_changed_elsewhere()
 	live = _has_live_stripe_subscription(sub)
 
 	if live and not _stripe_enabled():
@@ -995,6 +1005,37 @@ def _latest_invoice_voided(subscription_obj: Dict[str, Any]) -> bool:
 		return False
 	invoice = _as_dict(_stripe_module.Invoice.retrieve(latest))  # type: ignore[union-attr]
 	return invoice.get("status") == "void"
+
+
+# Invoices that pay for a billing period, as opposed to prorations and one-offs.
+_PERIOD_BILLING_REASONS = ("subscription_create", "subscription_cycle")
+
+
+def _period_paid(subscription_obj: Dict[str, Any]) -> bool:
+	"""Whether a paid invoice covers the subscription's current billing period.
+
+	Only the invoice that opens a period (on creation or renewal) counts, and
+	only one made since the period began. Without a known period start this
+	answers False. A read failure propagates.
+	"""
+	subscription_id = subscription_obj.get("id")
+	items = (subscription_obj.get("items") or {}).get("data") or []
+	item = items[0] if items else {}
+	period_start = item.get("current_period_start") or subscription_obj.get("current_period_start")
+	if not subscription_id or not period_start:
+		return False
+	listed = _as_dict(
+		_stripe_module.Invoice.list(  # type: ignore[union-attr]
+			subscription=subscription_id,
+			status="paid",
+			created={"gte": int(period_start)},
+			limit=10,
+		)
+	)
+	return any(
+		invoice.get("billing_reason") in _PERIOD_BILLING_REASONS
+		for invoice in listed.get("data") or []
+	)
 
 
 def _latest_subscription(subscription_obj: Dict[str, Any]) -> Dict[str, Any]:

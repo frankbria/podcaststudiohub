@@ -236,7 +236,10 @@ describe('BillingPage', () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/proxy/billing/subscription',
-        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'cancel', at_period_end: false, only_if_unpaid: true }) })
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ action: 'cancel', at_period_end: false, only_if_unpaid: true, subscription_id: 'sub_1' }),
+        })
       )
     )
   })
@@ -260,12 +263,20 @@ describe('BillingPage', () => {
 
   it('switches a paid Stripe plan to Free at the end of the period', async () => {
     const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
-    mockApi([overview('pro', 'sub_1'), overview('pro', 'sub_1', false)], { tier: 'pro' })
+    const fetchMock = mockApi([overview('pro', 'sub_1'), overview('pro', 'sub_1', false)], { tier: 'pro' })
 
     render(<BillingPage />)
     await userEvent.click(await screen.findByRole('button', { name: 'Switch to Free' }))
 
     expect(confirm).toHaveBeenCalledWith('Switch to Free at the end of your current billing period?')
+    // The cancel names the subscription shown, so a replaced one is refused.
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/proxy/billing/subscription',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ action: 'cancel', at_period_end: true, subscription_id: 'sub_1' }),
+      })
+    )
     await waitFor(() =>
       expect(showSuccessToast).toHaveBeenCalledWith('Your plan will switch to Free at the end of this billing period.')
     )

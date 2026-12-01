@@ -1202,6 +1202,100 @@ class TestPr748RoundThirteenGuards:
 		bs._stripe_module.Subscription.modify.assert_not_called()
 
 
+class TestPr748RoundFourteenGuards:
+	"""Third-party review, round 14 (PR #748)."""
+
+	@staticmethod
+	def _voided_but_renewed(bs, cycle_invoices) -> None:
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_r14",
+			"status": "active",
+			"latest_invoice": "in_adjustment",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_creator_test"}, "current_period_start": 1764547200}]},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": cycle_invoices}
+
+	@pytest.mark.asyncio
+	async def test_a_paid_up_plan_can_be_kept_after_a_later_invoice_was_voided(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r14a", "sub_r14", "creator")
+		self._voided_but_renewed(bs, [{"id": "in_cycle", "status": "paid", "billing_reason": "subscription_cycle"}])
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator", keep_only=True)
+
+		assert sub.auto_renew is True
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_r14", cancel_at_period_end=False)
+		bs._stripe_module.Invoice.list.assert_called_once_with(
+			subscription="sub_r14", status="paid", created={"gte": 1764547200}, limit=10
+		)
+
+	@pytest.mark.asyncio
+	async def test_a_paid_proration_alone_does_not_pay_for_the_period(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r14b", "sub_r14", "creator")
+		self._voided_but_renewed(bs, [{"id": "in_prorate", "status": "paid", "billing_reason": "subscription_update"}])
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator", keep_only=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_reading_the_periods_invoices_failing_changes_nothing(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r14c", "sub_r14", "creator")
+		self._voided_but_renewed(bs, [])
+		bs._stripe_module.Invoice.list.side_effect = bs._stripe_module.error.StripeError("down")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator", keep_only=True)
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.parametrize("at_period_end", [True, False])
+	@pytest.mark.asyncio
+	async def test_a_cancel_for_a_replaced_subscription_is_refused(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, at_period_end: bool
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_r14d", "sub_new_pro", "pro")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(
+				test_db, user_id, tenant_id, at_period_end=at_period_end,
+				only_if_unpaid=not at_period_end, expected_subscription_id="sub_old_creator",
+			)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Subscription.modify.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		await test_db.refresh(sub)
+		assert sub.auto_renew is True
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	async def test_a_cancel_naming_the_current_subscription_goes_ahead(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r14e", "sub_r14e", "pro")
+
+		sub = await bs.cancel_subscription(
+			test_db, user_id, tenant_id, at_period_end=True, expected_subscription_id="sub_r14e"
+		)
+
+		assert sub.auto_renew is False
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_r14e", cancel_at_period_end=True)
+
+
 class TestRoundTenGuards:
 	"""Third-party review, round 10 (PR #748)."""
 

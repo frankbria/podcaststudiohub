@@ -1869,6 +1869,54 @@ class TestPr748RoundTwentyTwoGuards:
 		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
 
 
+class TestPr748RoundTwentyThreeGuards:
+	"""Third-party review, round 23 (PR #748)."""
+
+	def test_a_billing_cycle_reset_this_period_counts_as_paying_for_it(
+		self, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [{"id": "in_reset", "status": "paid", "billing_reason": "subscription_update"}]
+		}
+		reset = {"id": "sub_r23", "current_period_start": 1_800_000_000, "billing_cycle_anchor": 1_800_000_000}
+		assert bs._period_paid(reset) is True
+		# Without a reset, a paid update invoice is a proration, not the period.
+		not_reset = {"id": "sub_r23", "current_period_start": 1_800_000_000, "billing_cycle_anchor": 1_700_000_000}
+		assert bs._period_paid(not_reset) is False
+
+	@pytest.mark.asyncio
+	async def test_a_second_tab_creating_the_row_first_is_not_an_error(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		import src.services.billing_service as bs
+		user_id = await _register_user(client, email_prefix="billing_r23_", full_name="Billing Race User")
+		tenant_id = uuid4()
+		arm_tenant_context(test_db, str(tenant_id))
+		first = await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+		first_id = first.id
+
+		# This request's read ran before the other tab's insert committed.
+		real_execute = test_db.execute
+		calls = {"n": 0}
+
+		class _NoRow:
+			def scalar_one_or_none(self):
+				return None
+
+		async def execute(statement, *args, **kwargs):
+			calls["n"] += 1
+			if calls["n"] == 1:
+				return _NoRow()
+			return await real_execute(statement, *args, **kwargs)
+
+		monkeypatch.setattr(test_db, "execute", execute)
+
+		sub = await bs.get_or_create_subscription(test_db, user_id, tenant_id)
+
+		assert sub.id == first_id
+
+
 class TestRoundTenGuards:
 	"""Third-party review, round 10 (PR #748)."""
 

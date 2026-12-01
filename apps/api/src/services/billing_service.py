@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..database import arm_tenant_context, set_tenant_context
 from ..models.billing_subscription import BillingSubscription, SubscriptionStatus, SubscriptionTier
@@ -56,15 +57,23 @@ async def get_or_create_subscription(db: AsyncSession, user_id: UUID, tenant_id:
 	)
 	sub = result.scalar_one_or_none()
 	if sub is None:
-		sub = BillingSubscription(
-			user_id=user_id,
-			tenant_id=tenant_id,
-			tier=SubscriptionTier.FREE,
-			status=SubscriptionStatus.ACTIVE,
+		# Two requests (the Plan page and voice settings in separate tabs) can
+		# both find no row; the one that inserts second keeps the first's row
+		# instead of failing on the unique user_id.
+		await db.execute(
+			pg_insert(BillingSubscription)
+			.values(
+				user_id=user_id,
+				tenant_id=tenant_id,
+				tier=SubscriptionTier.FREE,
+				status=SubscriptionStatus.ACTIVE,
+			)
+			.on_conflict_do_nothing(index_elements=[BillingSubscription.user_id])
 		)
-		db.add(sub)
 		await db.commit()
-		await db.refresh(sub)
+		sub = (
+			await db.execute(select(BillingSubscription).where(BillingSubscription.user_id == user_id))
+		).scalar_one()
 	return sub
 
 
@@ -1227,8 +1236,14 @@ def _period_paid(subscription_obj: Dict[str, Any]) -> bool:
 	period_start = item.get("current_period_start") or subscription_obj.get("current_period_start")
 	if not subscription_id or not period_start:
 		return False
+	reasons: tuple = _PERIOD_BILLING_REASONS
+	anchor = subscription_obj.get("billing_cycle_anchor")
+	if isinstance(anchor, (int, float)) and anchor >= period_start:
+		# The billing cycle was reset during this period (in the Dashboard or
+		# the API): the update's invoice charged for the new period.
+		reasons = reasons + ("subscription_update",)
 	return any(
-		invoice.get("billing_reason") in _PERIOD_BILLING_REASONS
+		invoice.get("billing_reason") in reasons
 		for invoice in _list_invoices(subscription_id, status="paid", created={"gte": int(period_start)})
 	)
 

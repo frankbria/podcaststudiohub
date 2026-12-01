@@ -202,7 +202,7 @@ function BillingContent() {
       // "keep" clears the cancellation, charges nothing, and is refused if
       // the plan changed elsewhere since this page loaded.
       // An unpaid subscription on Free ends now: it grants nothing to run out.
-      // A cancel or keep names the subscription this page shows (null for none),
+      // Every plan change names the subscription this page shows (null for none),
       // so it is refused if the account's subscription changed since the page loaded.
       const subscriptionRef = { subscription_id: data?.overview.subscription.stripe_subscription_id ?? null }
       const payload =
@@ -212,7 +212,7 @@ function BillingContent() {
           ? { action: "cancel", at_period_end: true, ...subscriptionRef }
           : action.kind === "keep"
             ? { action: "keep", tier: action.tier, ...subscriptionRef }
-            : { action: action.action, tier: action.tier }
+            : { action: action.action, tier: action.tier, ...subscriptionRef }
       const response = await fetch("/api/proxy/billing/subscription", {
         method: "PATCH",
         headers: { "content-type": "application/json" },

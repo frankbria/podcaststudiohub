@@ -756,6 +756,38 @@ def _hold_draft_invoice(invoice_id: str) -> bool:
 	return False
 
 
+def _after_failed_unpaid_cancel(
+	subscription_id: str, user_id: UUID, held_draft_id: Optional[str], stop_renewal: bool
+) -> None:
+	"""Leave a subscription whose unpaid cancel failed in the safest state.
+
+	A held draft is released so a live subscription is billed as before.
+	When an invoice is already void, which can't be undone, the subscription
+	is at least kept from renewing into a new charge (``stop_renewal``); a
+	retry of the button still ends it now.
+	"""
+	if held_draft_id:
+		_release_held_draft(held_draft_id, user_id)
+	if stop_renewal:
+		_stop_renewal_after_failed_cancel(subscription_id, user_id)
+
+
+def _list_invoices(subscription_id: str, **filters: Any) -> list[dict[str, Any]]:
+	"""Every invoice of a subscription matching ``filters``, across all pages."""
+	invoices: list[dict[str, Any]] = []
+	starting_after: Optional[str] = None
+	while True:
+		page_args: Dict[str, Any] = {"subscription": subscription_id, "limit": 100, **filters}
+		if starting_after:
+			page_args["starting_after"] = starting_after
+		page = _as_dict(_stripe_module.Invoice.list(**page_args))  # type: ignore[union-attr]
+		data = [_as_dict(invoice) for invoice in page.get("data") or []]
+		invoices.extend(data)
+		if not page.get("has_more") or not data or not data[-1].get("id"):
+			return invoices
+		starting_after = data[-1]["id"]
+
+
 def _release_held_draft(invoice_id: str, user_id: UUID) -> None:
 	"""Best effort: let a draft held for a cancel that then failed finalize again.
 
@@ -901,6 +933,7 @@ async def cancel_subscription(
 	if live:
 		_stripe_module.api_key = _get_stripe_key()  # type: ignore[union-attr]
 		held_draft_id: Optional[str] = None
+		voided_any = False
 		try:
 			if only_if_unpaid:
 				stripe_sub = _as_dict(
@@ -921,17 +954,51 @@ async def cancel_subscription(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
 					)
-				# Only the latest invoice is voided before the cancel: its payment
-				# is the one that would restore the plan, so voiding it is the
-				# guard against a payment racing this click. Older open invoices
-				# are voided after the cancel, so no failure here can leave them
-				# void on a subscription that stays in place.
+				# Every invoice that could still be paid is voided (or, for a
+				# draft, held) before the cancel, the latest first: voiding is
+				# what settles the race with a payment, since a paid invoice
+				# refuses the void and the cancel stops there with 409.
 				latest_id, latest_status = _latest_invoice_of(stripe_sub)
-				if latest_id and latest_status == "draft":
-					if _hold_draft_invoice(latest_id):
-						held_draft_id = latest_id
-				elif latest_id and latest_status not in ("void", "paid"):
-					_void_or_refuse_if_paid(latest_id)
+				older_open = [
+					invoice["id"]
+					for invoice in _list_invoices(sub.stripe_subscription_id, status="open")
+					if invoice.get("id") and invoice["id"] != latest_id
+				]
+				try:
+					if latest_id and latest_status == "draft":
+						if _hold_draft_invoice(latest_id):
+							held_draft_id = latest_id
+					elif latest_id and latest_status not in ("void", "paid"):
+						_void_or_refuse_if_paid(latest_id)
+						voided_any = True
+					for invoice_id in older_open:
+						_void_or_refuse_if_paid(invoice_id)
+						voided_any = True
+				except HTTPException as refused:
+					if refused.status_code == status.HTTP_409_CONFLICT:
+						# A payment landed, so the subscription stays: a held
+						# draft goes back to normal. Invoices voided before it
+						# can't be restored and need a look.
+						if held_draft_id:
+							_release_held_draft(held_draft_id, user_id)
+						if voided_any:
+							logger.error(
+								"A payment landed while ending unpaid subscription %s for user %s, "
+								"after some of its invoices were voided; check them in Stripe",
+								sub.stripe_subscription_id, user_id,
+							)
+					else:
+						_after_failed_unpaid_cancel(
+							sub.stripe_subscription_id, user_id, held_draft_id,
+							stop_renewal=voided_any or latest_status == "void",
+						)
+					raise
+				except _stripe_error_class():
+					_after_failed_unpaid_cancel(
+						sub.stripe_subscription_id, user_id, held_draft_id,
+						stop_renewal=voided_any or latest_status == "void",
+					)
+					raise
 			if at_period_end:
 				_stripe_module.Subscription.modify(  # type: ignore[union-attr]
 					sub.stripe_subscription_id, cancel_at_period_end=True
@@ -940,16 +1007,13 @@ async def cancel_subscription(
 				try:
 					_cancel_now(sub.stripe_subscription_id, retry=only_if_unpaid)
 				except _stripe_error_class():
-					if held_draft_id:
-						# Nothing was voided: release the held draft so the
-						# live subscription is billed as it was before the click.
-						_release_held_draft(held_draft_id, user_id)
-					elif only_if_unpaid:
-						# The latest invoice is already void and can't be
-						# restored, so at least stop the subscription from
-						# renewing into a new charge; a retry of this button
-						# still ends it now.
-						_stop_renewal_after_failed_cancel(sub.stripe_subscription_id, user_id)
+					if only_if_unpaid:
+						# Without a held draft, the latest invoice is void (by
+						# this click or an earlier one) and can't be restored.
+						_after_failed_unpaid_cancel(
+							sub.stripe_subscription_id, user_id, held_draft_id,
+							stop_renewal=voided_any or not held_draft_id,
+						)
 					raise
 				if only_if_unpaid:
 					_void_leftover_invoices(sub.stripe_subscription_id, user_id)
@@ -1071,17 +1135,9 @@ def _period_paid(subscription_obj: Dict[str, Any]) -> bool:
 	period_start = item.get("current_period_start") or subscription_obj.get("current_period_start")
 	if not subscription_id or not period_start:
 		return False
-	listed = _as_dict(
-		_stripe_module.Invoice.list(  # type: ignore[union-attr]
-			subscription=subscription_id,
-			status="paid",
-			created={"gte": int(period_start)},
-			limit=10,
-		)
-	)
 	return any(
 		invoice.get("billing_reason") in _PERIOD_BILLING_REASONS
-		for invoice in listed.get("data") or []
+		for invoice in _list_invoices(subscription_id, status="paid", created={"gte": int(period_start)})
 	)
 
 

@@ -1228,7 +1228,7 @@ class TestPr748RoundFourteenGuards:
 		assert sub.auto_renew is True
 		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_r14", cancel_at_period_end=False)
 		bs._stripe_module.Invoice.list.assert_called_once_with(
-			subscription="sub_r14", status="paid", created={"gte": 1764547200}, limit=10
+			subscription="sub_r14", status="paid", created={"gte": 1764547200}, limit=100
 		)
 
 	@pytest.mark.asyncio
@@ -1450,6 +1450,85 @@ class TestPr748RoundSixteenGuards:
 		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_draft", auto_advance=True)
 		# Nothing was voided, so the subscription is left to renew as before.
 		bs._stripe_module.Subscription.modify.assert_not_called()
+
+
+class TestPr748RoundSeventeenGuards:
+	"""Third-party review, round 17 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_an_older_invoice_paid_mid_cancel_keeps_the_plan_and_releases_the_draft(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# The newest renewal is a draft (held); an older open renewal invoice
+		# is charged before the click lands. The cancel must not go ahead.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r17a", "sub_r17a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_draft", "status": "draft"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		bs._stripe_module.Invoice.modify.return_value = {"status": "draft"}
+		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("not open")
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "paid"}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(
+				test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True
+			)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_older")
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_draft", auto_advance=True)
+
+	@pytest.mark.asyncio
+	async def test_open_invoices_are_read_across_pages(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r17b", "sub_r17b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.side_effect = [
+			{"data": [{"id": "in_a"}], "has_more": True},
+			{"data": [{"id": "in_b"}], "has_more": False},
+			{"data": []},
+		]
+
+		await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert bs._stripe_module.Invoice.void_invoice.call_args_list == [
+			call("in_latest"), call("in_a"), call("in_b"),
+		]
+		assert bs._stripe_module.Invoice.list.call_args_list[1] == call(
+			subscription="sub_r17b", limit=100, status="open", starting_after="in_a"
+		)
+
+	@pytest.mark.asyncio
+	async def test_a_period_invoice_on_a_later_page_still_pays_for_the_period(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r17c", "sub_r17c", "creator")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_r17c",
+			"status": "active",
+			"latest_invoice": "in_adjustment",
+			"items": {"data": [{"id": "si_1", "price": {"id": "price_creator_test"}, "current_period_start": 1764547200}]},
+		}
+		# Many paid adjustments push the renewal invoice past the first page.
+		bs._stripe_module.Invoice.list.side_effect = [
+			{"data": [{"id": f"in_adj{i}", "billing_reason": "subscription_update"} for i in range(100)], "has_more": True},
+			{"data": [{"id": "in_cycle", "billing_reason": "subscription_cycle"}], "has_more": False},
+		]
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator", keep_only=True)
+
+		assert sub.auto_renew is True
+		assert bs._stripe_module.Invoice.list.call_args_list[1].kwargs["starting_after"] == "in_adj99"
 
 
 class TestRoundTenGuards:
@@ -1896,22 +1975,26 @@ class TestCancelCallsStripe:
 	async def test_ending_an_unpaid_subscription_voids_what_it_owes_then_cancels(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
-		# The latest invoice is voided before the cancel (it guards against a
-		# racing payment); older open ones only after it.
+		# Every open invoice is voided before the cancel, the latest first:
+		# voiding is the guard against a racing payment on any of them.
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c4", "sub_c4")
 		bs._stripe_module.Subscription.retrieve.return_value = {
 			"status": "past_due",
 			"latest_invoice": {"id": "in_latest", "status": "open"},
 		}
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		# Before the cancel both are open; after it nothing is left.
+		bs._stripe_module.Invoice.list.side_effect = [
+			{"data": [{"id": "in_latest"}, {"id": "in_older"}]},
+			{"data": []},
+		]
 		order: list[str] = []
 		bs._stripe_module.Invoice.void_invoice.side_effect = lambda invoice_id: order.append(f"void {invoice_id}")
 		bs._stripe_module.Subscription.cancel.side_effect = lambda sub_id: order.append(f"cancel {sub_id}")
 
 		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
-		assert order == ["void in_latest", "cancel sub_c4", "void in_older"]
+		assert order == ["void in_latest", "void in_older", "cancel sub_c4"]
 		assert sub.status == "canceled"
 		assert sub.tier == "free"
 
@@ -1939,9 +2022,11 @@ class TestCancelCallsStripe:
 		bs._stripe_module.Subscription.cancel.assert_not_called()
 
 	@pytest.mark.asyncio
-	async def test_an_older_invoice_that_cannot_be_voided_does_not_undo_the_cancel(
+	async def test_an_older_invoice_that_cannot_be_voided_stops_the_cancel_retryably(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
+		# An older invoice left open could still be charged before the cancel,
+		# so a failure to void it is a 503 to retry, not a cancel anyway.
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c11", "sub_c11")
 		bs._stripe_module.Subscription.retrieve.return_value = {
@@ -1955,11 +2040,15 @@ class TestCancelCallsStripe:
 				raise bs._stripe_module.error.StripeError("timeout")
 
 		bs._stripe_module.Invoice.void_invoice.side_effect = void
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "open"}
 
-		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
-		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_c11")
-		assert sub.status == "canceled"
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+		# The latest invoice is already void, so renewal is stopped instead.
+		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c11", cancel_at_period_end=True)
 
 	@pytest.mark.asyncio
 	async def test_a_retry_after_the_invoice_was_voided_still_cancels(
@@ -2033,8 +2122,8 @@ class TestCancelCallsStripe:
 
 		assert exc.value.status_code == 503
 		assert bs._stripe_module.Subscription.cancel.call_count == 2
-		# Older invoices are left alone while the subscription stays.
-		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
+		# Every open invoice was voided before the cancel was tried.
+		assert bs._stripe_module.Invoice.void_invoice.call_args_list == [call("in_latest"), call("in_older")]
 		# The voided invoice can't come back, so renewal is stopped instead.
 		bs._stripe_module.Subscription.modify.assert_called_once_with("sub_c15", cancel_at_period_end=True)
 

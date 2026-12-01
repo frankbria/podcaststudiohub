@@ -289,6 +289,24 @@ describe('BillingPage', () => {
     )
   })
 
+  it('names the subscription shown when upgrading a paid plan', async () => {
+    const fetchMock = mockApi([overview('creator', 'sub_1'), overview('pro', 'sub_1')], { tier: 'pro' })
+
+    render(<BillingPage />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Upgrade to Pro' }))
+
+    // A subscription replaced since the page loaded is refused, not changed.
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/proxy/billing/subscription',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ action: 'upgrade', tier: 'pro', subscription_id: 'sub_1' }),
+        })
+      )
+    )
+  })
+
   it('reads a renewal time without an offset as UTC', async () => {
     // jest.config.js runs the tests in California's zone.
     const plan = overview('pro', 'sub_1')

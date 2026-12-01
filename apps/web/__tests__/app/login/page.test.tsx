@@ -47,8 +47,8 @@ describe('LoginPage', () => {
     mockSignIn.mockResolvedValue({ ok: true })
 
     render(<LoginPage />)
-    // The query string is cleared for the banner, but the pick is kept.
-    expect(window.location.search).toBe('')
+    // The banner flag is cleared; the pick stays in the URL so a reload keeps it.
+    expect(window.location.search).toBe('?plan=creator')
     await fillAndSubmit()
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?plan=creator'))

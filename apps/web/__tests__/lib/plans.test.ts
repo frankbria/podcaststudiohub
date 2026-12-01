@@ -2,6 +2,7 @@ import {
   chosenPlanId,
   formatMonthlyPrice,
   hasLiveSubscription,
+  paidPlanActive,
   planAction, planFeatures,
   providerAllowed,
   type BillingOverview,
@@ -91,6 +92,20 @@ describe("planAction around Stripe's own state", () => {
   it("offers to keep a paid plan that is scheduled to switch to Free", () => {
     const leaving = overview("pro", "sub_1", undefined, { auto_renew: false })
     expect(planAction(leaving, plans, pro)).toEqual({ kind: "keep", tier: "pro" })
+  })
+})
+
+describe("an unpaid subscription already moved to Free", () => {
+  it("can be ended now from the Free card", () => {
+    const unpaid = overview("free", "sub_1", undefined, { status: "past_due" })
+    expect(planAction(unpaid, plans, free)).toEqual({ kind: "end" })
+  })
+
+  it("is not a paid plan in force", () => {
+    expect(paidPlanActive(overview("free", "sub_1", undefined, { status: "past_due" }))).toBe(false)
+    expect(paidPlanActive(overview("pro", "sub_1", undefined, { status: "past_due" }))).toBe(false)
+    expect(paidPlanActive(overview("pro", "sub_1"))).toBe(true)
+    expect(paidPlanActive(overview("pro", null))).toBe(false)
   })
 })
 

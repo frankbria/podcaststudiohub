@@ -38,8 +38,10 @@ export default function LoginPage() {
     setPlan(planParam)
   }
   useEffect(() => {
-    if (registered) window.history.replaceState({}, "", window.location.pathname)
-  }, [registered])
+    // Keep a plan picked on the pricing page in the URL, so a reload before
+    // signing in still lands on the plan page.
+    if (registered) window.history.replaceState({}, "", plan ? `${window.location.pathname}?plan=${plan}` : window.location.pathname)
+  }, [registered, plan])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()

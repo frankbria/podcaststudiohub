@@ -65,11 +65,13 @@ export function useTtsSettings({
   }, [showTTSDialog])
 
   const premiumVoicesAllowed = PREMIUM_VOICE_PROVIDERS.every((p) => providerAllowed(planOverview, p))
-  // A premium voice picked before the plan loaded falls back to the default.
-  const provider =
-    !premiumVoicesAllowed && PREMIUM_VOICE_PROVIDERS.includes(newTtsProvider) ? "openai" : newTtsProvider
+  // A premium voice picked before the plan loaded stays picked, with the
+  // plan note showing, but can't be saved: swapping it for another voice
+  // would silently drop the voice IDs the user typed.
+  const provider = newTtsProvider
+  const premiumBlocked = !premiumVoicesAllowed && PREMIUM_VOICE_PROVIDERS.includes(provider)
 
-  const canSave = isTtsConfigValid(newTtsName, provider, newTtsVoice1Id, newTtsVoice2Id)
+  const canSave = !premiumBlocked && isTtsConfigValid(newTtsName, provider, newTtsVoice1Id, newTtsVoice2Id)
 
   const saveTTSConfig = async () => {
     if (!canSave) return

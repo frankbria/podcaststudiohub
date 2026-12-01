@@ -971,6 +971,44 @@ describe('EpisodePage TTS config creation', () => {
     expect(option).toHaveAttribute('aria-disabled', 'true')
   })
 
+  it('keeps an ElevenLabs pick but blocks saving it when a late plan answer leaves it out', async () => {
+    let answerPlan: (value: unknown) => void = () => {}
+    const planAnswer = new Promise((resolve) => {
+      answerPlan = resolve
+    })
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => planAnswer
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await userEvent.type(screen.getByLabelText('Name'), 'My ElevenLabs Config')
+    await userEvent.click(screen.getByLabelText(/select tts provider/i))
+    await userEvent.click(await screen.findByText('ElevenLabs'))
+    await userEvent.type(screen.getByLabelText('Voice 1 ID'), 'voice-1')
+    await userEvent.type(screen.getByLabelText('Voice 2 ID'), 'voice-2')
+    expect(screen.getByRole('button', { name: 'Save Configuration' })).toBeEnabled()
+
+    await act(async () => {
+      answerPlan({
+        ok: true,
+        json: async () => ({
+          subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+          usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+          features: { tts_providers: ['openai', 'edge'] },
+        }),
+      })
+    })
+
+    expect(await screen.findByText(/premium elevenlabs voices come with the creator and pro plans/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save Configuration' })).toBeDisabled()
+    // Nothing the user typed is thrown away.
+    expect(screen.getByLabelText('Voice 1 ID')).toHaveValue('voice-1')
+  })
+
   it('saves a new ElevenLabs TTS configuration with voice IDs', async () => {
     const fetchMock = withOverride(
       mockEpisodeFetchRouter(),

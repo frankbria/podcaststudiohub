@@ -10,7 +10,7 @@ import { showErrorToast, showSuccessToast, showWarningToast } from "@/lib/toast"
 import {
   chosenPlanId,
   formatMonthlyPrice,
-  hasLiveSubscription,
+  paidPlanActive,
   planAction,
   planFeatures,
   type BillingOverview,
@@ -55,6 +55,8 @@ function actionLabel(action: PlanAction, plan: Plan): string {
       return `Keep ${plan.name}`
     case "cancel":
       return "Switch to Free"
+    case "end":
+      return "Cancel unpaid subscription"
     case "change":
       return action.action === "upgrade" ? `Upgrade to ${plan.name}` : `Switch to ${plan.name}`
     case "checkout":
@@ -109,7 +111,9 @@ function BillingContent() {
       if (result) {
         setData(result)
         setLoading(false)
-        if (hasLiveSubscription(result.overview)) return
+        // A subscription id alone isn't enough: an incomplete one arrives
+        // before the payment settles and the paid plan is applied.
+        if (paidPlanActive(result.overview)) return
       }
       if (attempts >= CHECKOUT_POLL_ATTEMPTS) {
         showWarningToast("Your plan hasn't updated yet. Reload this page in a minute to see it.")
@@ -130,6 +134,11 @@ function BillingContent() {
   const choose = async (plan: Plan, action: PlanAction) => {
     if (action.kind === "current") return
     if (action.kind === "cancel" && !window.confirm("Switch to Free at the end of your current billing period?")) return
+    if (
+      action.kind === "end" &&
+      !window.confirm("Cancel your unpaid subscription now? You'll stay on Free and won't be charged again.")
+    )
+      return
     setBusyPlan(plan.id)
     try {
       if (action.kind === "checkout") {
@@ -148,8 +157,11 @@ function BillingContent() {
       }
       // Choosing the current plan again undoes a scheduled switch to Free:
       // the API's same-plan change clears the cancellation and charges nothing.
+      // An unpaid subscription on Free ends now: it grants nothing to run out.
       const payload =
-        action.kind === "cancel"
+        action.kind === "end"
+          ? { action: "cancel", at_period_end: false }
+          : action.kind === "cancel"
           ? { action: "cancel", at_period_end: true }
           : action.kind === "keep"
             ? { action: "upgrade", tier: action.tier }
@@ -165,7 +177,9 @@ function BillingContent() {
         return
       }
       showSuccessToast(
-        action.kind === "cancel"
+        action.kind === "end"
+          ? "Your unpaid subscription is canceled."
+          : action.kind === "cancel"
           ? "Your plan will switch to Free at the end of this billing period."
           : action.kind === "keep"
             ? `You'll stay on ${plan.name}.`
@@ -266,7 +280,7 @@ function BillingContent() {
               <CardFooter>
                 <Button
                   className="w-full"
-                  variant={action.kind === "current" || action.kind === "cancel" ? "outline" : "default"}
+                  variant={action.kind === "current" || action.kind === "cancel" || action.kind === "end" ? "outline" : "default"}
                   disabled={action.kind === "current" || pendingFree || busyPlan !== null}
                   onClick={() => void choose(plan, action)}
                 >

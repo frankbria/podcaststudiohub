@@ -25,11 +25,11 @@ const catalog = {
   premium_minute_multiplier: 4,
 }
 
-function overview(tier: string, subscriptionId: string | null, autoRenew = true) {
+function overview(tier: string, subscriptionId: string | null, autoRenew = true, status = 'active') {
   return {
     subscription: {
       tier,
-      status: 'active',
+      status,
       renewal_date: '2027-01-01T00:00:00Z',
       auto_renew: autoRenew,
       stripe_subscription_id: subscriptionId,
@@ -99,6 +99,26 @@ describe('BillingPage', () => {
     expect(showWarningToast).not.toHaveBeenCalled()
   })
 
+  it('keeps reading past an incomplete subscription until the paid plan applies', async () => {
+    jest.useFakeTimers()
+    mockSearch = 'checkout=success'
+    mockApi([
+      overview('free', null),
+      overview('free', 'sub_1', true, 'past_due'),
+      overview('pro', 'sub_1'),
+    ])
+
+    render(<BillingPage />)
+    await screen.findByText(/You're on Free/)
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(3000)
+      })
+    }
+
+    await waitFor(() => expect(screen.getByText(/You're on Pro/)).toBeInTheDocument())
+  })
+
   it('says so when the plan still has not updated after a minute', async () => {
     jest.useFakeTimers()
     mockSearch = 'checkout=success'
@@ -127,6 +147,21 @@ describe('BillingPage', () => {
       )
     )
     await waitFor(() => expect(screen.getByRole('button', { name: 'Current plan' })).toBeInTheDocument())
+  })
+
+  it('lets an account moved to Free end its unpaid subscription now', async () => {
+    jest.spyOn(window, 'confirm').mockReturnValue(true)
+    const fetchMock = mockApi([overview('free', 'sub_1', true, 'past_due'), overview('free', null)])
+
+    render(<BillingPage />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancel unpaid subscription' }))
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/proxy/billing/subscription',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ action: 'cancel', at_period_end: false }) })
+      )
+    )
   })
 
   it('points out the plan picked before signing up', async () => {

@@ -77,6 +77,11 @@ export function hasLiveSubscription(overview: BillingOverview): boolean {
   return overview.subscription.stripe_subscription_id !== null && overview.subscription.status !== "canceled"
 }
 
+/** True once a checkout has taken effect: a paid plan on a subscription in good standing. */
+export function paidPlanActive(overview: BillingOverview): boolean {
+  return hasLiveSubscription(overview) && overview.subscription.status === "active" && overview.subscription.tier !== "free"
+}
+
 /** A plan id carried in a URL (?plan=pro), or null when it isn't one. */
 export function chosenPlanId(value: string | null): string | null {
   return value !== null && /^[a-z]{1,32}$/.test(value) ? value : null
@@ -88,17 +93,21 @@ export type PlanAction =
   | { kind: "checkout"; tier: string }
   | { kind: "change"; tier: string; action: "upgrade" | "downgrade" }
   | { kind: "cancel" }
+  | { kind: "end" }
 
 /**
  * What choosing `target` does for someone on `overview`'s plan, mirroring the
  * API: a first paid plan goes through Stripe Checkout; a change between paid
  * plans is a PATCH; moving to Free cancels at the end of the period, and
- * choosing the current paid plan again before then keeps it.
+ * choosing the current paid plan again before then keeps it. An account
+ * already moved to Free while Stripe still holds its unpaid subscription can
+ * end that subscription now, since it grants nothing.
  */
 export function planAction(overview: BillingOverview, plans: Plan[], target: Plan): PlanAction {
   const current = overview.subscription.tier
   const live = hasLiveSubscription(overview)
   if (current === target.id) {
+    if (target.price_monthly === 0 && live) return { kind: "end" }
     const switchingToFree = live && !overview.subscription.auto_renew && target.price_monthly > 0
     return switchingToFree ? { kind: "keep", tier: target.id } : { kind: "current" }
   }

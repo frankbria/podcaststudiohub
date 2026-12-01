@@ -886,9 +886,10 @@ def _release_held_draft(invoice_id: str, user_id: UUID) -> None:
 def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Set[str]) -> None:
 	"""After the cancel, void older invoices the ended subscription still lists as open.
 
-	Best effort. Cancelling already stops Stripe from collecting them, so one
-	that can't be voided now is left open and logged, never a reason to undo
-	or fail a cancel that has happened.
+	Best effort, with one retry. Cancelling already stops Stripe from
+	collecting them, so one that can't be voided is logged as an error for a
+	person to void (it can still be paid by hand), never a reason to undo or
+	fail a cancel that has happened.
 
 	Stripe has no cancel-if-unpaid, and nothing stops a customer paying an
 	invoice by hand on its hosted page, so a payment can still land in the one
@@ -896,10 +897,21 @@ def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Se
 	last check saw paid; an invoice paid since then is logged as an error for
 	a person to settle in Stripe (refund it, or restore the plan).
 	"""
-	try:
-		invoices = _list_invoices(subscription_id)
-	except _stripe_error_class() as exc:
-		logger.warning("Listing invoices of ended subscription for user %s failed: %s", user_id, exc)
+	invoices: Optional[List[Dict[str, Any]]] = None
+	for attempt in range(2):
+		try:
+			invoices = _list_invoices(subscription_id)
+			break
+		except _stripe_error_class() as exc:
+			if attempt:
+				# Open invoices can still be paid by hand after the cancel.
+				logger.error(
+					"Could not list invoices of ended subscription %s for user %s; void any "
+					"still open in Stripe: %s",
+					subscription_id, user_id, exc,
+				)
+				return
+	if invoices is None:
 		return
 	for invoice_id in sorted(_paid_invoice_ids(invoices) - paid_before):
 		logger.error(
@@ -910,13 +922,19 @@ def _void_leftover_invoices(subscription_id: str, user_id: UUID, paid_before: Se
 	for invoice in invoices:
 		if invoice.get("status") != "open" or not invoice.get("id"):
 			continue
-		try:
-			_stripe_module.Invoice.void_invoice(invoice["id"])  # type: ignore[union-attr]
-		except _stripe_error_class() as exc:
-			logger.warning(
-				"Voiding leftover invoice %s for user %s failed; it stays open and uncollected: %s",
-				invoice["id"], user_id, exc,
-			)
+		for attempt in range(2):
+			try:
+				_stripe_module.Invoice.void_invoice(invoice["id"])  # type: ignore[union-attr]
+				break
+			except _stripe_error_class() as exc:
+				if attempt:
+					# Stripe no longer collects it, but it can still be paid
+					# by hand on its invoice page.
+					logger.error(
+						"Voiding leftover invoice %s for user %s failed; it is still open and "
+						"payable by hand, so void it in Stripe: %s",
+						invoice["id"], user_id, exc,
+					)
 
 
 def _cancel_now(subscription_id: str, retry: bool) -> None:
@@ -1038,15 +1056,13 @@ async def cancel_subscription(
 						sub.stripe_subscription_id, expand=["latest_invoice"]
 					)
 				)
-				_, shown_latest_status = _latest_invoice_of(stripe_sub)
 				if _paid_since_loaded(stripe_sub) or (
-					shown_latest_status == "void"
-					and stripe_sub.get("status") != "paused"
-					and _period_paid(stripe_sub)
+					stripe_sub.get("status") != "paused" and _period_paid(stripe_sub)
 				):
-					# A void latest invoice is no sign of an unpaid period when
-					# the invoice that opened the period has been paid: a voided
-					# adjustment after the renewal was paid leaves a paid plan.
+					# Whatever the latest invoice is, a period whose opening
+					# invoice was paid is a paid plan: an adjustment voided or
+					# gone past due after the renewal was paid doesn't make
+					# the period unpaid.
 					raise HTTPException(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
@@ -1122,25 +1138,28 @@ async def cancel_subscription(
 						or latest_status not in ("draft", "void", "paid")
 					)
 					if touches_latest and latest_id:
-						if latest_status == "draft":
-							# Recorded before the call, as above: a hold whose
-							# answer is lost is still released if the cancel
-							# fails. A paid one is not touched again.
+						# Recorded before the call, as above: a hold whose
+						# answer is lost (a draft, or a void that finds a
+						# draft) is still released if the cancel fails. A
+						# manual hold is never recorded, so never released;
+						# a paid or voided invoice is dropped again.
+						record = not latest_already_held
+						if record:
 							paused_ids.append(latest_id)
-							try:
-								held = _hold_draft_invoice(latest_id)
-							except HTTPException as refused:
-								if refused.status_code == status.HTTP_409_CONFLICT:
-									paused_ids.remove(latest_id)
-								raise
-							if held is False:
+						try:
+							held = (
+								_hold_draft_invoice(latest_id)
+								if latest_status == "draft"
+								else _void_or_refuse_if_paid(latest_id)
+							)
+						except HTTPException as refused:
+							if record and refused.status_code == status.HTTP_409_CONFLICT:
 								paused_ids.remove(latest_id)
-						else:
-							held = _void_or_refuse_if_paid(latest_id)
-							if held is True and not latest_already_held:
-								paused_ids.append(latest_id)
+							raise
 						if held is False:
 							latest_void = True
+							if record:
+								paused_ids.remove(latest_id)
 				except HTTPException as refused:
 					# 409: a payment landed, so the subscription stays as it
 					# was. Otherwise the cancel can be retried.

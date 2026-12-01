@@ -1993,6 +1993,67 @@ class TestPr748RoundTwentyFiveGuards:
 		]
 
 
+class TestPr748RoundTwentySixGuards:
+	"""Third-party review, round 26 (PR #748)."""
+
+	@pytest.mark.asyncio
+	async def test_a_paid_renewal_with_an_adjustment_past_due_is_not_ended(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r26a", "sub_r26a")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_r26a",
+			"status": "past_due",
+			"current_period_start": 1_800_000_000,
+			"latest_invoice": {"id": "in_adjust", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {
+			"data": [{"id": "in_renewal", "status": "paid", "billing_reason": "subscription_cycle"}]
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_a_hold_found_by_the_void_whose_answer_is_lost_is_released(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_r26b", "sub_r26b")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": "in_bare",
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": []}
+		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("draft")
+		bs._stripe_module.Invoice.retrieve.return_value = {"status": "draft"}
+		# The hold is applied, but its answer is lost.
+		bs._stripe_module.Invoice.modify.side_effect = [
+			bs._stripe_module.error.StripeError("timeout"),
+			{"id": "in_bare", "status": "draft"},
+		]
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		assert bs._stripe_module.Invoice.modify.call_args_list[-1] == call("in_bare", auto_advance=True)
+
+	def test_a_leftover_void_that_fails_once_is_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older", "status": "open"}]}
+		bs._stripe_module.Invoice.void_invoice.side_effect = [bs._stripe_module.error.StripeError("busy"), {}]
+
+		bs._void_leftover_invoices("sub_r26c", uuid4(), set())
+
+		assert bs._stripe_module.Invoice.void_invoice.call_count == 2
+
+
 class TestRoundTenGuards:
 	"""Third-party review, round 10 (PR #748)."""
 

@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { chosenPlanId } from "@/lib/plans"
+import { safeCallbackPath } from "@/lib/safe-callback"
 
 export default function LoginPage() {
   const router = useRouter()
@@ -58,7 +59,10 @@ export default function LoginPage() {
       if (result?.error) {
         setError("Invalid email or password")
       } else {
-        router.push(plan ? `/billing?plan=${plan}` : "/dashboard")
+        // A plan picked on the pricing page wins, then the page the visitor
+        // was sent here from, then the dashboard.
+        const callback = safeCallbackPath(searchParams.get("callbackUrl"))
+        router.push(plan ? `/billing?plan=${plan}` : callback ?? "/dashboard")
       }
     } catch {
       setError("An error occurred. Please try again.")

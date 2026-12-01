@@ -54,6 +54,26 @@ describe('LoginPage', () => {
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?plan=creator'))
   })
 
+  it('returns to the page the sign-in was asked from', async () => {
+    window.history.replaceState({}, '', '/login?callbackUrl=%2Fbilling%3Fcheckout%3Dsuccess')
+    mockSignIn.mockResolvedValue({ error: null })
+
+    render(<LoginPage />)
+    await fillAndSubmit()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?checkout=success'))
+  })
+
+  it('ignores a return address on another site', async () => {
+    window.history.replaceState({}, '', '/login?callbackUrl=%2F%2Fevil.example')
+    mockSignIn.mockResolvedValue({ error: null })
+
+    render(<LoginPage />)
+    await fillAndSubmit()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/dashboard'))
+  })
+
   it('redirects to /dashboard on successful sign-in', async () => {
     mockSignIn.mockResolvedValue({ error: null })
 

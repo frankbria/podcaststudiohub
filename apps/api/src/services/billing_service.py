@@ -113,14 +113,67 @@ def _plan_name(tier: str) -> str:
 	return PRICING_TIERS.get(tier, {}).get("name", tier.title())
 
 
+# Price ids already checked against the catalog, so a busy checkout doesn't
+# read the same Price from Stripe on every request. A Price's amount and
+# interval can't change once created, so a confirmed match stays true.
+_CONFIRMED_PRICE_IDS: set[str] = set()
+
+
+def _price_matches_catalog(tier: str, price_id: str) -> bool:
+	"""True when the Stripe Price bills what the plan pages advertise.
+
+	The pages show ``PRICING_TIERS``; Stripe bills the configured Price. A
+	mismatch (a wrong env value, a Price for another amount or interval) would
+	charge customers something other than what they were shown.
+	"""
+	if price_id in _CONFIRMED_PRICE_IDS:
+		return True
+	price = _as_dict(_stripe_module.Price.retrieve(price_id))  # type: ignore[union-attr]
+	expected_cents = int(round(float(PRICING_TIERS[tier]["price_monthly"]) * 100))
+	recurring = price.get("recurring") or {}
+	matches = (
+		price.get("active", True)
+		and price.get("unit_amount") == expected_cents
+		and (price.get("currency") or "").lower() == "usd"
+		and recurring.get("interval") == "month"
+		and recurring.get("interval_count", 1) == 1
+	)
+	if matches:
+		_CONFIRMED_PRICE_IDS.add(price_id)
+	else:
+		logger.error(
+			"Stripe Price %s for the %s plan doesn't match the catalog ($%s/month): "
+			"amount=%s currency=%s recurring=%s active=%s",
+			price_id,
+			tier,
+			PRICING_TIERS[tier]["price_monthly"],
+			price.get("unit_amount"),
+			price.get("currency"),
+			recurring,
+			price.get("active"),
+		)
+	return bool(matches)
+
+
 def _require_price_id(tier: str) -> str:
+	unavailable = HTTPException(
+		status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+		detail=f"The {_plan_name(tier)} plan is not available for purchase yet.",
+	)
 	price_id = price_id_for_tier(tier)
 	if not price_id:
 		logger.error("No Stripe price configured for the %s plan (STRIPE_PRICE_%s_MONTHLY)", tier, tier.upper())
+		raise unavailable
+	try:
+		matches = _price_matches_catalog(tier, price_id)
+	except _stripe_error_class() as exc:
+		logger.warning("Could not read Stripe Price %s: %s", price_id, exc)
 		raise HTTPException(
 			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-			detail=f"The {_plan_name(tier)} plan is not available for purchase yet.",
-		)
+			detail="Billing couldn't be reached just now. Try again in a moment.",
+		) from exc
+	if not matches:
+		raise unavailable
 	return price_id
 
 
@@ -506,39 +559,98 @@ async def change_subscription_tier(
 	return sub
 
 
-def _void_unpaid_invoices(subscription_id: str, latest_invoice: Any) -> None:
-	"""Void what an unpaid subscription still owes, refusing if it was just paid.
+def _latest_invoice_of(stripe_sub: dict[str, Any]) -> tuple[str | None, str | None]:
+	"""The id and status of a subscription's latest invoice (expanded or bare id)."""
+	latest = stripe_sub.get("latest_invoice")
+	if isinstance(latest, dict):
+		return latest.get("id"), latest.get("status")
+	if isinstance(latest, str):
+		return latest, None
+	return None, None
 
-	Voiding only succeeds on an unpaid invoice, so it is the step that settles
-	the race with a payment retry: once an invoice is void it can't be charged,
-	and if the charge landed first the void fails and we learn it was paid. The
-	invoice that made the subscription unpaid (its latest when we checked) is
-	voided by id, not only if it is still listed as open, so a payment that
-	lands between the status check and the listing is caught as well.
+
+def _paid_since_loaded(stripe_sub: dict[str, Any]) -> bool:
+	"""Whether the subscription the page showed as unpaid has been paid since.
+
+	A paid latest invoice is a payment. A paying status is one too, unless the
+	latest invoice is void: voiding a past-due subscription's invoice can turn
+	it active in Stripe, so a retry after an earlier attempt voided the invoice
+	and then failed to cancel must not read that as a payment.
 	"""
-	invoice_ids: list[str] = []
-	if isinstance(latest_invoice, dict):
-		if latest_invoice.get("id") and latest_invoice.get("status") not in ("paid", "void"):
-			invoice_ids.append(latest_invoice["id"])
-	elif isinstance(latest_invoice, str):
-		invoice_ids.append(latest_invoice)
-	listed = _as_dict(
-		_stripe_module.Invoice.list(subscription=subscription_id, status="open", limit=100)  # type: ignore[union-attr]
-	)
+	_, latest_status = _latest_invoice_of(stripe_sub)
+	if latest_status == "paid":
+		return True
+	return stripe_sub.get("status") in _PAID_STATUSES and latest_status != "void"
+
+
+def _void_or_refuse_if_paid(invoice_id: str) -> None:
+	"""Void an invoice, refusing with 409 if a payment beat us to it.
+
+	Voiding only succeeds on an unpaid invoice, so it settles the race with a
+	payment retry: once the invoice is void it can't be charged, and if the
+	charge landed first the void fails and we learn it was paid.
+	"""
+	try:
+		_stripe_module.Invoice.void_invoice(invoice_id)  # type: ignore[union-attr]
+	except _stripe_error_class():
+		current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]
+		if current.get("status") == "paid":
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=_PAID_SINCE_LOADED,
+			)
+		if current.get("status") != "void":
+			raise
+
+
+def _void_leftover_invoices(subscription_id: str, user_id: UUID) -> None:
+	"""After the cancel, void older invoices the ended subscription still lists as open.
+
+	Best effort. Cancelling already stops Stripe from collecting them, so one
+	that can't be voided now is left open and logged, never a reason to undo
+	or fail a cancel that has happened.
+	"""
+	try:
+		listed = _as_dict(
+			_stripe_module.Invoice.list(subscription=subscription_id, status="open", limit=100)  # type: ignore[union-attr]
+		)
+	except _stripe_error_class() as exc:
+		logger.warning("Listing open invoices of ended subscription for user %s failed: %s", user_id, exc)
+		return
 	for invoice in listed.get("data") or []:
-		if invoice.get("id") and invoice["id"] not in invoice_ids:
-			invoice_ids.append(invoice["id"])
-	for invoice_id in invoice_ids:
+		if not invoice.get("id"):
+			continue
 		try:
-			_stripe_module.Invoice.void_invoice(invoice_id)  # type: ignore[union-attr]
+			_stripe_module.Invoice.void_invoice(invoice["id"])  # type: ignore[union-attr]
+		except _stripe_error_class() as exc:
+			logger.warning(
+				"Voiding leftover invoice %s for user %s failed; it stays open and uncollected: %s",
+				invoice["id"], user_id, exc,
+			)
+
+
+def _cancel_now(subscription_id: str, retry: bool) -> None:
+	"""Cancel a Stripe subscription immediately.
+
+	With ``retry`` a failed call is tried once more in place: ending an unpaid
+	subscription has already voided its latest invoice, and leaving it there
+	could let Stripe mark the subscription active again.
+	"""
+	attempts = 2 if retry else 1
+	for attempt in range(attempts):
+		try:
+			_stripe_module.Subscription.cancel(subscription_id)  # type: ignore[union-attr]
+			return
 		except _stripe_error_class():
-			current = _as_dict(_stripe_module.Invoice.retrieve(invoice_id))  # type: ignore[union-attr]
-			if current.get("status") == "paid":
-				raise HTTPException(
-					status_code=status.HTTP_409_CONFLICT,
-					detail=_PAID_SINCE_LOADED,
-				)
-			if current.get("status") != "void":
+			# Voiding an incomplete subscription's first invoice ends it in
+			# Stripe on its own, and a cancel whose reply was lost has ended
+			# it too; anything else is a real failure.
+			current = _as_dict(
+				_stripe_module.Subscription.retrieve(subscription_id)  # type: ignore[union-attr]
+			)
+			if current.get("status") in _STRIPE_ENDED_STATUSES:
+				return
+			if attempt == attempts - 1:
 				raise
 
 
@@ -556,9 +668,9 @@ async def cancel_subscription(
 	"""Cancel subscription, in Stripe first when there is a Stripe subscription.
 
 	``only_if_unpaid`` is the billing page's "end my unpaid subscription": it
-	rechecks Stripe and voids what is owed before cancelling, and refuses when
-	the subscription has been paid since the page loaded, so a payment that
-	lands mid-click is never taken and then thrown away.
+	rechecks Stripe and refuses when the subscription has been paid since the
+	page loaded, voids the latest invoice so a payment can't land mid-click and
+	then be thrown away, cancels, and only then voids older open invoices.
 	"""
 	if only_if_unpaid and at_period_end:
 		# Ending an unpaid subscription voids what it owes, which can end it in
@@ -587,27 +699,27 @@ async def cancel_subscription(
 						sub.stripe_subscription_id, expand=["latest_invoice"]
 					)
 				)
-				if stripe_sub.get("status") in _PAID_STATUSES:
+				if _paid_since_loaded(stripe_sub):
 					raise HTTPException(
 						status_code=status.HTTP_409_CONFLICT,
 						detail=_PAID_SINCE_LOADED,
 					)
-				_void_unpaid_invoices(sub.stripe_subscription_id, stripe_sub.get("latest_invoice"))
+				# Only the latest invoice is voided before the cancel: its payment
+				# is the one that would restore the plan, so voiding it is the
+				# guard against a payment racing this click. Older open invoices
+				# are voided after the cancel, so no failure here can leave them
+				# void on a subscription that stays in place.
+				latest_id, latest_status = _latest_invoice_of(stripe_sub)
+				if latest_id and latest_status != "void":
+					_void_or_refuse_if_paid(latest_id)
 			if at_period_end:
 				_stripe_module.Subscription.modify(  # type: ignore[union-attr]
 					sub.stripe_subscription_id, cancel_at_period_end=True
 				)
 			else:
-				try:
-					_stripe_module.Subscription.cancel(sub.stripe_subscription_id)  # type: ignore[union-attr]
-				except _stripe_error_class():
-					# Voiding an incomplete subscription's first invoice ends it
-					# in Stripe on its own; anything else is a real failure.
-					current = _as_dict(
-						_stripe_module.Subscription.retrieve(sub.stripe_subscription_id)  # type: ignore[union-attr]
-					)
-					if current.get("status") not in _STRIPE_ENDED_STATUSES:
-						raise
+				_cancel_now(sub.stripe_subscription_id, retry=only_if_unpaid)
+				if only_if_unpaid:
+					_void_leftover_invoices(sub.stripe_subscription_id, user_id)
 		except _stripe_error_class() as exc:
 			logger.warning("Cancelling subscription for user %s failed in Stripe: %s", user_id, exc)
 			raise HTTPException(

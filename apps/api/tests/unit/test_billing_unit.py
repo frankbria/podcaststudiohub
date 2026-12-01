@@ -396,6 +396,20 @@ class TestCreateCheckoutInvalidTier:
 		assert exc.value.status_code == 400
 
 
+def _catalog_price(price_id: str) -> dict:
+	"""A Stripe Price that bills what the catalog advertises for the test price ids."""
+	from src.utils.pricing import PRICING_TIERS
+
+	tier = {"price_creator_test": "creator", "price_pro_test": "pro"}.get(price_id, "pro")
+	return {
+		"id": price_id,
+		"active": True,
+		"unit_amount": int(PRICING_TIERS[tier]["price_monthly"] * 100),
+		"currency": "usd",
+		"recurring": {"interval": "month", "interval_count": 1},
+	}
+
+
 def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 	"""Enable billing_service's real-Stripe code path with a fake stripe SDK.
 
@@ -429,6 +443,7 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 			retrieve=MagicMock(return_value={"items": {"data": [{"id": "si_1"}]}}),
 			list=MagicMock(return_value={"data": []}),
 		),
+		Price=types.SimpleNamespace(retrieve=MagicMock(side_effect=_catalog_price)),
 		Invoice=types.SimpleNamespace(
 			list=MagicMock(return_value={"data": []}),
 			void_invoice=MagicMock(),
@@ -438,6 +453,7 @@ def _enable_fake_stripe_sdk(monkeypatch: pytest.MonkeyPatch):
 	monkeypatch.setattr(bs, "_STRIPE_AVAILABLE", True)
 	monkeypatch.setattr(bs, "_stripe_module", fake)
 	monkeypatch.setattr(bs, "_get_stripe_key", lambda: "fake-stripe-key")
+	monkeypatch.setattr(bs, "_CONFIRMED_PRICE_IDS", set())
 	monkeypatch.setattr(settings, "STRIPE_PRICE_CREATOR_MONTHLY", "price_creator_test", raising=False)
 	monkeypatch.setattr(settings, "STRIPE_PRICE_PRO_MONTHLY", "price_pro_test", raising=False)
 	monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", "whsec_test", raising=False)
@@ -680,6 +696,44 @@ async def _paid_user(test_db, client, bs, customer="cus_paid", subscription="sub
 	sub.stripe_subscription_id = subscription
 	await test_db.commit()
 	return user_id, tenant_id, sub
+
+
+class TestPriceMatchesCatalog:
+	def test_a_price_that_bills_the_advertised_amount_is_used_and_remembered(
+		self, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		assert bs._require_price_id("creator") == "price_creator_test"
+		assert bs._require_price_id("creator") == "price_creator_test"
+		bs._stripe_module.Price.retrieve.assert_called_once_with("price_creator_test")
+
+	@pytest.mark.parametrize(
+		"change",
+		[
+			{"unit_amount": 3000},
+			{"currency": "eur"},
+			{"recurring": {"interval": "year", "interval_count": 1}},
+			{"active": False},
+		],
+	)
+	def test_a_price_that_bills_something_else_is_refused(self, monkeypatch: pytest.MonkeyPatch, change) -> None:
+		# The pages say $25/month; a Price for another amount or interval must not be charged.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Price.retrieve.side_effect = lambda price_id: {**_catalog_price(price_id), **change}
+
+		with pytest.raises(HTTPException) as exc:
+			bs._require_price_id("creator")
+
+		assert exc.value.status_code == 503
+
+	def test_a_stripe_error_reading_the_price_is_retryable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		bs._stripe_module.Price.retrieve.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(HTTPException) as exc:
+			bs._require_price_id("pro")
+
+		assert exc.value.status_code == 503
 
 
 class TestPriceMapping:
@@ -1307,15 +1361,22 @@ class TestCancelCallsStripe:
 	async def test_ending_an_unpaid_subscription_voids_what_it_owes_then_cancels(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
+		# The latest invoice is voided before the cancel (it guards against a
+		# racing payment); older open ones only after it.
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c4", "sub_c4")
-		bs._stripe_module.Subscription.retrieve.return_value = {"status": "past_due"}
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_open"}]}
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		order: list[str] = []
+		bs._stripe_module.Invoice.void_invoice.side_effect = lambda invoice_id: order.append(f"void {invoice_id}")
+		bs._stripe_module.Subscription.cancel.side_effect = lambda sub_id: order.append(f"cancel {sub_id}")
 
 		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
-		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_open")
-		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_c4")
+		assert order == ["void in_latest", "cancel sub_c4", "void in_older"]
 		assert sub.status == "canceled"
 		assert sub.tier == "free"
 
@@ -1324,11 +1385,14 @@ class TestCancelCallsStripe:
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:
 		# Stripe's retry charges the card after the status check: the void then
-		# fails because the invoice is paid, and nothing is cancelled.
+		# fails because the invoice is paid, and nothing else is touched.
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c5", "sub_c5")
-		bs._stripe_module.Subscription.retrieve.return_value = {"status": "past_due"}
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_paid"}]}
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_paid", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
 		bs._stripe_module.Invoice.void_invoice.side_effect = bs._stripe_module.error.StripeError("not open")
 		bs._stripe_module.Invoice.retrieve.return_value = {"status": "paid"}
 
@@ -1336,7 +1400,106 @@ class TestCancelCallsStripe:
 			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
 		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_paid")
 		bs._stripe_module.Subscription.cancel.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_an_older_invoice_that_cannot_be_voided_does_not_undo_the_cancel(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c11", "sub_c11")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_latest", "status": "open"},
+		}
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+
+		def void(invoice_id: str) -> None:
+			if invoice_id == "in_older":
+				raise bs._stripe_module.error.StripeError("timeout")
+
+		bs._stripe_module.Invoice.void_invoice.side_effect = void
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_c11")
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_a_retry_after_the_invoice_was_voided_still_cancels(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		# An earlier attempt voided the latest invoice and then failed to cancel;
+		# Stripe may now show the subscription active, which is not a payment.
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c12", "sub_c12")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "active",
+			"latest_invoice": {"id": "in_voided", "status": "void"},
+		}
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+		bs._stripe_module.Subscription.cancel.assert_called_once_with("sub_c12")
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_a_paid_latest_invoice_is_a_payment_whatever_the_status(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c13", "sub_c13")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"status": "past_due",
+			"latest_invoice": {"id": "in_done", "status": "paid"},
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 409
+		bs._stripe_module.Invoice.void_invoice.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_a_cancel_that_fails_once_after_the_void_is_retried(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c14", "sub_c14")
+		bs._stripe_module.Subscription.retrieve.side_effect = [
+			{"status": "past_due", "latest_invoice": {"id": "in_latest", "status": "open"}},
+			{"status": "past_due"},
+		]
+		bs._stripe_module.Subscription.cancel.side_effect = [bs._stripe_module.error.StripeError("timeout"), None]
+
+		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert bs._stripe_module.Subscription.cancel.call_count == 2
+		assert sub.status == "canceled"
+
+	@pytest.mark.asyncio
+	async def test_a_cancel_that_keeps_failing_is_a_retryable_error(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c15", "sub_c15")
+		bs._stripe_module.Subscription.retrieve.side_effect = [
+			{"status": "past_due", "latest_invoice": {"id": "in_latest", "status": "open"}},
+			{"status": "past_due"},
+			{"status": "past_due"},
+		]
+		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_older"}]}
+		bs._stripe_module.Subscription.cancel.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
+
+		assert exc.value.status_code == 503
+		assert bs._stripe_module.Subscription.cancel.call_count == 2
+		# Older invoices are left alone while the subscription stays.
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_latest")
 
 	@pytest.mark.asyncio
 	async def test_a_payment_that_lands_before_the_invoice_listing_keeps_the_plan(
@@ -1382,14 +1545,14 @@ class TestCancelCallsStripe:
 		bs = _enable_fake_stripe_sdk(monkeypatch)
 		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_c6", "sub_c6")
 		bs._stripe_module.Subscription.retrieve.side_effect = [
-			{"status": "incomplete"},
+			{"status": "incomplete", "latest_invoice": {"id": "in_first", "status": "open"}},
 			{"status": "incomplete_expired"},
 		]
-		bs._stripe_module.Invoice.list.return_value = {"data": [{"id": "in_first"}]}
 		bs._stripe_module.Subscription.cancel.side_effect = bs._stripe_module.error.StripeError("already ended")
 
 		sub = await bs.cancel_subscription(test_db, user_id, tenant_id, at_period_end=False, only_if_unpaid=True)
 
+		bs._stripe_module.Invoice.void_invoice.assert_called_once_with("in_first")
 		assert sub.status == "canceled"
 		assert sub.tier == "free"
 

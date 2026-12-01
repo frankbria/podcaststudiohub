@@ -51,7 +51,7 @@ export default function SignupPage() {
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle>Create Account</CardTitle>
-          <CardDescription>Sign up for Podcastfy Studio</CardDescription>
+          <CardDescription>Sign up for Podcast Studio Hub</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -110,6 +110,11 @@ export default function SignupPage() {
               Already have an account?{" "}
               <Link href="/login" className="text-primary hover:underline">
                 Sign in
+              </Link>
+            </div>
+            <div className="text-center text-sm">
+              <Link href="/pricing" className="text-muted-foreground hover:underline">
+                See plans and pricing
               </Link>
             </div>
           </form>

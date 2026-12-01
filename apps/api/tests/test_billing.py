@@ -57,6 +57,28 @@ async def test_get_usage_requires_auth(client):
 
 
 # ---------------------------------------------------------------------------
+# GET /billing/plans — public catalog
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plans_are_public_and_match_the_launch_pricing(client):
+	"""The pricing page reads this without a sign-in; it must show what billing enforces."""
+	response = await client.get("/billing/plans")
+	assert response.status_code == 200, response.text
+	body = response.json()
+	assert body["premium_minute_multiplier"] == 4
+	plans = {p["id"]: p for p in body["plans"]}
+	assert [p["id"] for p in body["plans"]] == ["free", "creator", "pro"]
+	assert (plans["free"]["price_monthly"], plans["free"]["minutes_per_month"]) == (0, 20)
+	assert (plans["creator"]["price_monthly"], plans["creator"]["minutes_per_month"]) == (25, 200)
+	assert (plans["pro"]["price_monthly"], plans["pro"]["minutes_per_month"]) == (49, 500)
+	assert plans["free"]["premium_voices"] is False
+	assert plans["creator"]["premium_voices"] is True
+	assert plans["pro"]["premium_voices"] is True
+
+
+# ---------------------------------------------------------------------------
 # GET /billing/subscription — overview
 # ---------------------------------------------------------------------------
 

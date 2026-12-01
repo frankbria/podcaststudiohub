@@ -1,14 +1,14 @@
-# Podcastfy Studio Hub 🎤️
+# Podcast Studio Hub 🎤️
 
 [![Follow on X](https://img.shields.io/twitter/follow/FrankBria18044?style=social)](https://x.com/FrankBria18044)
 
-A multi-tenant SaaS platform for AI-generated podcasts, built on top of the open-source [Podcastfy](https://github.com/souzatharsis/podcastfy) package.
+A multi-tenant SaaS platform for AI-generated podcasts. It began as a wrapper around the open-source [Podcastfy](https://github.com/souzatharsis/podcastfy) package and now runs its own generation engine (`apps/api/src/engine/`).
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 ## Overview
 
-Podcastfy Studio Hub is a full-stack web application that provides a user-friendly interface and multi-tenant architecture for generating AI-powered podcasts from various content sources. It wraps the powerful Podcastfy engine with:
+Podcast Studio Hub is a full-stack web application that turns web pages, PDFs, YouTube videos and plain text into AI-generated podcast episodes. Around the generation engine it provides:
 
 - **User authentication and authorization** (JWT-based)
 - **Project and episode management**
@@ -40,10 +40,10 @@ podcaststudiohub/
 - Alembic for database migrations
 - Celery + Redis for async task processing
 - Bcrypt for password hashing
-- Podcastfy v0.4.1 for podcast generation
+- In-repo generation engine (`src/engine/`): scripts via the Google Gemini and OpenAI SDKs, voices via OpenAI, ElevenLabs and Edge TTS
 
 **Frontend (Next.js)**
-- Next.js 15 (App Router)
+- Next.js 16 (App Router)
 - TypeScript
 - React 19
 - Tailwind CSS + Shadcn/UI components
@@ -60,9 +60,9 @@ podcaststudiohub/
 ## Features
 
 ### Core Podcast Generation
-- Transform content (websites, PDFs, plain text) into engaging audio conversations
-- Support for 100+ LLM models via LiteLLM (OpenAI, Anthropic, Google Gemini)
-- Multiple TTS providers (OpenAI, ElevenLabs, Google, Edge TTS)
+- Transform content (websites, PDFs, YouTube videos, plain text) into engaging audio conversations
+- Scripts written with Google Gemini or OpenAI models
+- Standard voices (OpenAI, Edge TTS) and premium ElevenLabs voices
 - Short-form (2-5 min) and long-form (30+ min) podcasts
 - Multi-language support
 
@@ -74,6 +74,25 @@ podcaststudiohub/
 - **Background Processing**: Async generation with progress tracking
 - **Multi-tenant**: Complete data isolation per user
 - **Storage**: Local filesystem with optional S3 integration
+
+## Plans
+
+Plans are metered in minutes of finished audio. The numbers below are defined once in
+`apps/api/src/utils/pricing.py`; the public `/pricing` page and the in-app `/billing` page read them from
+`GET /billing/plans`, so they cannot drift from what billing enforces.
+
+| Plan | Price | Audio minutes a month | Voices | Storage |
+|---|---|---|---|---|
+| Free | $0 | 20 | Standard | 1 GB |
+| Creator | $25/month | 200 | Standard and premium | 10 GB |
+| Pro | $49/month | 500 | Standard and premium | 50 GB |
+
+- A premium (ElevenLabs) audio minute counts as 4 minutes of allowance.
+- Minutes reset on the 1st of each month and do not roll over; generation stops at the limit.
+- Paid plans are bought through Stripe Checkout and charged at the Stripe Price ids in
+  `STRIPE_PRICE_CREATOR_MONTHLY` and `STRIPE_PRICE_PRO_MONTHLY`. Billing also needs `STRIPE_SECRET_KEY`,
+  `STRIPE_WEBHOOK_SECRET` and a webhook endpoint for `customer.subscription.*` events at
+  `/billing/webhooks/stripe`.
 
 ## Getting Started
 
@@ -315,6 +334,13 @@ podcaststudiohub/
 - `GET /api/generate/status/{task_id}` - Get generation status
 - `GET /api/episodes/{id}/audio` - Download audio file
 
+### Billing
+- `GET /api/billing/plans` - Public plan catalog (no sign-in)
+- `GET /api/billing/subscription` - Current plan, minutes used and plan features
+- `POST /api/billing/checkout` - Start Stripe Checkout for a paid plan
+- `PATCH /api/billing/subscription` - Upgrade, downgrade or cancel
+- `GET /api/billing/usage` - Usage for the current month
+
 See full API documentation at http://localhost:8000/docs (when running locally).
 
 ## Testing
@@ -402,31 +428,19 @@ Contributions are welcome! Please:
 - **TypeScript**: Follow ESLint config, use Prettier formatter
 - **Git**: Conventional commits preferred
 
-## Upstream Podcastfy Package
+## Origins
 
-This project is built on top of the excellent [Podcastfy](https://github.com/souzatharsis/podcastfy) package by Tharsis T. P. Souza. The core podcast generation engine is consumed as a pinned **pip dependency** (`podcastfy==0.4.1`, declared in `apps/api/pyproject.toml`) — it is not vendored in this repo.
-
-### Upgrading the engine
-
-To update to a newer version of Podcastfy, bump the pin in `apps/api/pyproject.toml` and re-sync:
-
-```bash
-cd apps/api
-# edit pyproject.toml: podcastfy==<new-version>
-uv sync
-```
-
-The pin is intentional: backend task kwargs are coupled to the upstream call signature (see #204), so re-check `src/services/` and `src/tasks/` against the new signature before relying on the upgrade.
+This project began as a wrapper around the excellent [Podcastfy](https://github.com/souzatharsis/podcastfy)
+package by Tharsis T. P. Souza. That dependency was removed in #543: generation now runs on the in-repo engine
+in `apps/api/src/engine/`, and `tests/test_dependency_reachability.py` keeps podcastfy's dependency tree out.
 
 ## License
 
 This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
 
-The embedded Podcastfy package is also licensed under Apache 2.0.
-
 ## Acknowledgments
 
-- [Podcastfy](https://github.com/souzatharsis/podcastfy) by Tharsis T. P. Souza - The core podcast generation engine
+- [Podcastfy](https://github.com/souzatharsis/podcastfy) by Tharsis T. P. Souza - The project this one grew out of
 - [FastAPI](https://fastapi.tiangolo.com/) - Modern Python web framework
 - [Next.js](https://nextjs.org/) - React framework for production
 - [Shadcn/UI](https://ui.shadcn.com/) - Beautiful UI components
@@ -440,4 +454,4 @@ The embedded Podcastfy package is also licensed under Apache 2.0.
 ---
 
 **Repository**: https://github.com/frankbria/podcaststudiohub
-**Upstream**: https://github.com/souzatharsis/podcastfy
+**Origin**: https://github.com/souzatharsis/podcastfy

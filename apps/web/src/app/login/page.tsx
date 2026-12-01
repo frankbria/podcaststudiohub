@@ -61,7 +61,7 @@ export default function LoginPage() {
     <main id="main-content" className="min-h-screen flex items-center justify-center bg-background">
       <Card className="w-full max-w-md">
         <CardHeader>
-          <CardTitle>Podcastfy Studio</CardTitle>
+          <CardTitle>Podcast Studio Hub</CardTitle>
           <CardDescription>Sign in to your account</CardDescription>
         </CardHeader>
         <CardContent>
@@ -113,6 +113,11 @@ export default function LoginPage() {
               Don&apos;t have an account?{" "}
               <Link href="/signup" className="text-primary hover:underline">
                 Sign up
+              </Link>
+            </div>
+            <div className="text-center text-sm">
+              <Link href="/pricing" className="text-muted-foreground hover:underline">
+                See plans and pricing
               </Link>
             </div>
           </form>

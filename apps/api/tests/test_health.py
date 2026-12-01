@@ -69,7 +69,7 @@ async def test_root_endpoint(client: AsyncClient):
     assert "docs" in data
 
     # Assert expected values
-    assert data["message"] == "Podcastfy API"
+    assert data["message"] == "Podcast Studio Hub API"
     assert data["docs"] == "/docs"
 
 

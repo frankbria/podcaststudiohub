@@ -162,7 +162,7 @@ async def send_verification_email(
 
     return await send_email(
         to_email=user_email,
-        subject="Verify your Podcastfy account",
+        subject="Verify your Podcast Studio Hub account",
         html_content=html_content,
         text_content=text_content,
     )

@@ -948,6 +948,29 @@ describe('EpisodePage TTS config creation', () => {
     expect(saveBtn).toBeEnabled()
   })
 
+  it('does not offer ElevenLabs on a plan without premium voices', async () => {
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => Promise.resolve({
+        ok: true,
+        json: async () => ({
+          subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+          usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+          features: { tts_providers: ['openai', 'edge'] },
+        }),
+      })
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    expect(await screen.findByText(/premium elevenlabs voices come with the creator and pro plans/i)).toBeInTheDocument()
+    await userEvent.click(screen.getByLabelText(/select tts provider/i))
+    const option = await screen.findByRole('option', { name: 'ElevenLabs (Creator and Pro plans)' })
+    expect(option).toHaveAttribute('aria-disabled', 'true')
+  })
+
   it('saves a new ElevenLabs TTS configuration with voice IDs', async () => {
     const fetchMock = withOverride(
       mockEpisodeFetchRouter(),

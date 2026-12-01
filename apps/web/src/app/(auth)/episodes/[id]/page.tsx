@@ -200,6 +200,8 @@ function EpisodePage() {
         onVoice2Change={tts.setNewTtsVoice2Id}
         saving={tts.savingTts}
         canSave={tts.canSave}
+        premiumVoicesAllowed={tts.premiumVoicesAllowed}
+        premiumMultiplier={tts.premiumMultiplier}
         onSave={tts.saveTTSConfig}
         onApply={tts.applyTTSConfig}
       />

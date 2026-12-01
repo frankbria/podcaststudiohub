@@ -1,5 +1,5 @@
 """
-Configuration management for Podcastfy API
+Configuration management for the Podcast Studio Hub API
 Loads environment variables and provides application settings
 """
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables"""
 
     # Application
-    APP_NAME: str = "Podcastfy API"
+    APP_NAME: str = "Podcast Studio Hub API"
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = False
     # Fail-closed default: unset environments behave as production (no mock
@@ -86,7 +86,8 @@ class Settings(BaseSettings):
     # Recurring Stripe Price ids, one per self-serve plan (src/utils/pricing.py).
     # Checkout charges these, and webhooks map them back to a tier, so the
     # amount lives in Stripe alone. Live Pro is price_1UhY42IT5ze7p2kgqkqOdYeT
-    # ($49/month); sandbox Pro is price_1UYXE8IQJlgBsDUatCkHjAMl.
+    # ($49/month). Sandbox Pro is price_1UYXE8IQJlgBsDUatCkHjAMl and sandbox
+    # Creator is price_1UhfgKIQJlgBsDUa78yAeFVB ($25/month).
     STRIPE_PRICE_CREATOR_MONTHLY: Optional[str] = None
     STRIPE_PRICE_PRO_MONTHLY: Optional[str] = None
 
@@ -146,7 +147,7 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: Optional[str] = None
     SMTP_USE_TLS: bool = True
     EMAIL_FROM: str = "noreply@podcaststudiohub.com"
-    EMAIL_FROM_NAME: str = "Podcastfy"
+    EMAIL_FROM_NAME: str = "Podcast Studio Hub"
     FRONTEND_URL: str = "http://localhost:3000"
     # Public origin of this API, used to build externally fetchable URLs
     # (e.g. RSSFeed.public_url -> {API_PUBLIC_BASE_URL}/feeds/{id}/podcast.xml).

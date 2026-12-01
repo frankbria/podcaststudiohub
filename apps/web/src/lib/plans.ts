@@ -1,0 +1,92 @@
+/**
+ * Plan catalog shared by the public pricing page and the in-app plan page.
+ *
+ * The numbers come from the API's GET /billing/plans, which reads the same
+ * table billing enforces (apps/api/src/utils/pricing.py), so neither page can
+ * drift from what a plan actually allows. Nothing here hard-codes a price.
+ */
+
+export interface Plan {
+  id: string
+  name: string
+  price_monthly: number
+  minutes_per_month: number
+  premium_voices: boolean
+  storage_gb: number
+}
+
+export interface PlansResponse {
+  plans: Plan[]
+  premium_minute_multiplier: number
+}
+
+/** The subset of GET /billing/subscription the plan page reads. */
+export interface BillingOverview {
+  subscription: {
+    tier: string
+    status: string
+    renewal_date: string | null
+    auto_renew: boolean
+    stripe_subscription_id: string | null
+  }
+  usage: {
+    minutes_used: number
+    minutes_reserved: number
+    minutes_limit: number | null
+  }
+  features: {
+    tts_providers?: string[] | "all"
+  }
+}
+
+export const PREMIUM_VOICE_PROVIDERS = ["elevenlabs"]
+
+export function formatMonthlyPrice(plan: Plan): string {
+  return plan.price_monthly === 0 ? "Free" : `$${plan.price_monthly}/month`
+}
+
+/** Feature lines for a plan card, worded the same on both pages. */
+export function planFeatures(plan: Plan, multiplier: number): string[] {
+  return [
+    `${plan.minutes_per_month} audio minutes a month`,
+    plan.premium_voices
+      ? `Standard and premium ElevenLabs voices (a premium minute counts as ${multiplier})`
+      : "Standard voices",
+    `${plan.storage_gb} GB of storage`,
+  ]
+}
+
+/** True when the plan behind this overview may generate with the provider. */
+export function providerAllowed(overview: BillingOverview | null, provider: string): boolean {
+  // Before the plan has loaded, allow the pick: the server refuses a voice the
+  // plan lacks when generation starts, so this is guidance, not enforcement.
+  if (!overview) return true
+  const allowed = overview.features?.tts_providers
+  if (allowed === undefined || allowed === "all") return true
+  return allowed.includes(provider)
+}
+
+export type PlanAction =
+  | { kind: "current" }
+  | { kind: "checkout"; tier: string }
+  | { kind: "change"; tier: string; action: "upgrade" | "downgrade" }
+  | { kind: "cancel" }
+
+/**
+ * What choosing `target` does for someone on `overview`'s plan, mirroring the
+ * API: a first paid plan goes through Stripe Checkout; a change between paid
+ * plans is a PATCH; moving to Free cancels at the end of the period.
+ */
+export function planAction(overview: BillingOverview, plans: Plan[], target: Plan): PlanAction {
+  const current = overview.subscription.tier
+  if (current === target.id) return { kind: "current" }
+  const hasPaidSubscription = overview.subscription.stripe_subscription_id !== null && current !== "free"
+  if (target.price_monthly === 0) return { kind: "cancel" }
+  if (!hasPaidSubscription) return { kind: "checkout", tier: target.id }
+  const currentPrice = plans.find((p) => p.id === current)?.price_monthly ?? 0
+  return {
+    kind: "change",
+    tier: target.id,
+    action: target.price_monthly > currentPrice ? "upgrade" : "downgrade",
+  }
+}

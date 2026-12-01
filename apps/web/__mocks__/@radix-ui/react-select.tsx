@@ -84,8 +84,8 @@ Label.displayName = 'SelectLabel'
 
 const Item = React.forwardRef<
   HTMLDivElement,
-  React.HTMLAttributes<HTMLDivElement> & { value: string }
->(({ children, className, value: itemValue, ...props }, ref) => {
+  React.HTMLAttributes<HTMLDivElement> & { value: string; disabled?: boolean }
+>(({ children, className, value: itemValue, disabled, ...props }, ref) => {
   // Mirror real @radix-ui/react-select: an empty-string Item value is forbidden
   // and throws at render. Without this guard, the mock silently accepted "" and
   // hid the production crash (#299).
@@ -100,7 +100,12 @@ const Item = React.forwardRef<
       ref={ref}
       role="option"
       className={className}
+      // Mirror real @radix-ui/react-select: a disabled item is marked and
+      // cannot be chosen.
+      aria-disabled={disabled ? true : undefined}
+      data-disabled={disabled ? "" : undefined}
       onClick={() => {
+        if (disabled) return
         setValue(itemValue)
         onValueChange?.(itemValue)
         setOpen(false)

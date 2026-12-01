@@ -68,6 +68,23 @@ describe('route protection', () => {
     expect(res?.headers.get('location') ?? '').toContain('/login')
   })
 
+  it('protects /billing', async () => {
+    mockGetToken.mockResolvedValue(null)
+
+    const res = await callMiddleware('/billing')
+
+    expect(res?.status).toBe(307)
+    expect(res?.headers.get('location') ?? '').toContain('/login')
+  })
+
+  it('lets unauthenticated requests reach /pricing', async () => {
+    mockGetToken.mockResolvedValue(null)
+
+    const res = await callMiddleware('/pricing')
+
+    expect(res?.status).not.toBe(307)
+  })
+
   it('lets unauthenticated requests reach public pages', async () => {
     mockGetToken.mockResolvedValue(null)
 

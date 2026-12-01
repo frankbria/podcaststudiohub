@@ -38,6 +38,7 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
         "/openapi.json",
         "/auth/login",
         "/auth/register",
+        "/billing/plans",
     }
 
     async def dispatch(self, request: Request, call_next):

@@ -60,6 +60,30 @@ class BillingOverviewResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Public plan catalog
+# ---------------------------------------------------------------------------
+
+
+class PlanInfo(BaseModel):
+	"""One self-serve plan as the pricing page shows it."""
+
+	id: str
+	name: str
+	price_monthly: int
+	minutes_per_month: int
+	premium_voices: bool
+	storage_gb: int
+
+
+class PlansResponse(BaseModel):
+	"""The plans anyone can sign up for, cheapest first."""
+
+	plans: List[PlanInfo]
+	# A premium-voice audio minute draws this many minutes of allowance.
+	premium_minute_multiplier: int
+
+
+# ---------------------------------------------------------------------------
 # Checkout schemas
 # ---------------------------------------------------------------------------
 

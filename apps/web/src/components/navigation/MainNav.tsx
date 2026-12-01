@@ -14,12 +14,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { HugeiconsIcon } from "@hugeicons/react"
-import { UserCircle02Icon, Logout01Icon, Home01Icon, RssIcon } from "@hugeicons/core-free-icons"
+import { UserCircle02Icon, Logout01Icon, Home01Icon, RssIcon, CreditCardIcon } from "@hugeicons/core-free-icons"
 import { ThemeToggle } from "@/components/ThemeToggle"
 
 const NAV_LINKS = [
   { href: "/dashboard", label: "Dashboard", icon: Home01Icon },
   { href: "/distribution", label: "Distribution", icon: RssIcon },
+  { href: "/billing", label: "Plan", icon: CreditCardIcon },
 ]
 
 export function MainNav() {
@@ -48,7 +49,7 @@ export function MainNav() {
         <div className="flex justify-between items-center h-16">
           <div className="flex items-center gap-4">
             <Link href="/dashboard" className="text-2xl font-bold text-primary">
-              Podcastfy Studio
+              Podcast Studio Hub
             </Link>
             <div className="hidden sm:flex items-center gap-1">
               {NAV_LINKS.map((link) => (

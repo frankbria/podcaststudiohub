@@ -58,7 +58,7 @@ export function SpotifyConnectDialog({ open, onOpenChange }: SpotifyConnectDialo
             Connect Spotify
           </DialogTitle>
           <DialogDescription>
-            Authorize Podcastfy Studio Hub to distribute episodes to Spotify for Podcasters.
+            Authorize Podcast Studio Hub to distribute episodes to Spotify for Podcasters.
           </DialogDescription>
         </DialogHeader>
         <p className="text-sm text-muted-foreground">

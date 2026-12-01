@@ -11,12 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import get_db
 from ..middleware.auth import get_current_user
 from ..models import User
-from ..utils.pricing import get_tier_features, get_tier_limit
+from ..utils.pricing import PREMIUM_MINUTE_MULTIPLIER, get_tier_features, get_tier_limit, public_plans
 from ..schemas.billing import (
 	BillingOverviewResponse,
 	CheckoutRequest,
 	CheckoutResponse,
 	OverageCharges,
+	PlansResponse,
 	SubscriptionResponse,
 	SubscriptionUpdateRequest,
 	UsageDetailResponse,
@@ -25,6 +26,17 @@ from ..schemas.billing import (
 from ..services import billing_service, usage_service
 
 router = APIRouter(prefix="/billing", tags=["billing"])
+
+
+# ---------------------------------------------------------------------------
+# GET /billing/plans — public plan catalog (no sign-in)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/plans", response_model=PlansResponse)
+async def list_plans():
+	"""List the plans anyone can sign up for, for the public pricing page."""
+	return PlansResponse(plans=public_plans(), premium_minute_multiplier=PREMIUM_MINUTE_MULTIPLIER)
 
 
 # ---------------------------------------------------------------------------

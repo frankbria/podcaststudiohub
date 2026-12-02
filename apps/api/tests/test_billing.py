@@ -57,6 +57,28 @@ async def test_get_usage_requires_auth(client):
 
 
 # ---------------------------------------------------------------------------
+# GET /billing/plans — public catalog
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plans_are_public_and_match_the_launch_pricing(client):
+	"""The pricing page reads this without a sign-in; it must show what billing enforces."""
+	response = await client.get("/billing/plans")
+	assert response.status_code == 200, response.text
+	body = response.json()
+	assert body["premium_minute_multiplier"] == 4
+	plans = {p["id"]: p for p in body["plans"]}
+	assert [p["id"] for p in body["plans"]] == ["free", "creator", "pro"]
+	assert (plans["free"]["price_monthly"], plans["free"]["minutes_per_month"]) == (0, 20)
+	assert (plans["creator"]["price_monthly"], plans["creator"]["minutes_per_month"]) == (25, 200)
+	assert (plans["pro"]["price_monthly"], plans["pro"]["minutes_per_month"]) == (49, 500)
+	assert plans["free"]["premium_voices"] is False
+	assert plans["creator"]["premium_voices"] is True
+	assert plans["pro"]["premium_voices"] is True
+
+
+# ---------------------------------------------------------------------------
 # GET /billing/subscription — overview
 # ---------------------------------------------------------------------------
 
@@ -192,6 +214,20 @@ async def test_downgrade_subscription_to_free(client):
 
 
 @pytest.mark.asyncio
+async def test_keep_only_keeps_the_plan_already_held(client):
+	"""keep never changes the plan: it refuses a plan other than the current one."""
+	headers = await register_and_login(client)
+	await client.patch("/billing/subscription", headers=headers, json={"action": "upgrade", "tier": "creator"})
+
+	refused = await client.patch("/billing/subscription", headers=headers, json={"action": "keep", "tier": "pro"})
+	assert refused.status_code == 409
+
+	kept = await client.patch("/billing/subscription", headers=headers, json={"action": "keep", "tier": "creator"})
+	assert kept.status_code == 200
+	assert kept.json()["tier"] == "creator"
+
+
+@pytest.mark.asyncio
 async def test_cancel_subscription_at_period_end(client):
 	"""Cancel at period end should set auto_renew=False."""
 	headers = await register_and_login(client)
@@ -203,6 +239,33 @@ async def test_cancel_subscription_at_period_end(client):
 	assert response.status_code == 200
 	data = response.json()
 	assert data["auto_renew"] is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_naming_another_subscription_is_refused(client):
+	"""A page that showed a different Stripe subscription can't cancel this one."""
+	headers = await register_and_login(client)
+	response = await client.patch(
+		"/billing/subscription",
+		headers=headers,
+		json={"action": "cancel", "at_period_end": True, "subscription_id": "sub_from_an_old_page"},
+	)
+	assert response.status_code == 409
+	overview = await client.get("/billing/subscription", headers=headers)
+	assert overview.json()["subscription"]["auto_renew"] is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_naming_no_subscription_goes_ahead_when_there_is_none(client):
+	"""A page that showed no Stripe subscription can cancel while there still is none."""
+	headers = await register_and_login(client)
+	response = await client.patch(
+		"/billing/subscription",
+		headers=headers,
+		json={"action": "cancel", "at_period_end": True, "subscription_id": None},
+	)
+	assert response.status_code == 200
+	assert response.json()["auto_renew"] is False
 
 
 @pytest.mark.asyncio

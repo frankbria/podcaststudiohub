@@ -25,6 +25,7 @@ export const Moon01Icon = mockIcon
 export const Computer01Icon = mockIcon
 export const Home01Icon = mockIcon
 export const RssIcon = mockIcon
+export const CreditCardIcon = mockIcon
 export const Analytics01Icon = mockIcon
 export const Chart01Icon = mockIcon
 export const SpotifyIcon = mockIcon

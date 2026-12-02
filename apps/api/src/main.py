@@ -1,5 +1,5 @@
 """
-Main FastAPI application for Podcastfy GUI API
+Main FastAPI application for the Podcast Studio Hub API
 """
 import asyncio
 from contextlib import asynccontextmanager
@@ -70,7 +70,7 @@ app.add_middleware(CorrelationIdMiddleware)
 async def root():
     """Root endpoint"""
     return {
-        "message": "Podcastfy API",
+        "message": "Podcast Studio Hub API",
         "version": settings.APP_VERSION,
         "docs": "/docs"
     }

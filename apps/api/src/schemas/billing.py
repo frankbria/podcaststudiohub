@@ -60,6 +60,30 @@ class BillingOverviewResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Public plan catalog
+# ---------------------------------------------------------------------------
+
+
+class PlanInfo(BaseModel):
+	"""One self-serve plan as the pricing page shows it."""
+
+	id: str
+	name: str
+	price_monthly: int
+	minutes_per_month: int
+	premium_voices: bool
+	storage_gb: int
+
+
+class PlansResponse(BaseModel):
+	"""The plans anyone can sign up for, cheapest first."""
+
+	plans: List[PlanInfo]
+	# A premium-voice audio minute draws this many minutes of allowance.
+	premium_minute_multiplier: int
+
+
+# ---------------------------------------------------------------------------
 # Checkout schemas
 # ---------------------------------------------------------------------------
 
@@ -83,11 +107,17 @@ class CheckoutResponse(BaseModel):
 
 
 class SubscriptionUpdateRequest(BaseModel):
-	"""Request to upgrade, downgrade, or cancel subscription"""
+	"""Request to upgrade, downgrade, keep, or cancel a subscription"""
 
-	action: str = Field(..., pattern="^(upgrade|downgrade|cancel)$")
+	# "keep" undoes a scheduled switch to Free and never changes the plan.
+	action: str = Field(..., pattern="^(upgrade|downgrade|keep|cancel)$")
 	tier: Optional[str] = Field(None, pattern="^(free|creator|pro|enterprise)$")
 	at_period_end: bool = True
+	# Cancel only while Stripe still shows the subscription unpaid.
+	only_if_unpaid: bool = False
+	# The Stripe subscription the page showed; a plan change is refused when the
+	# account's subscription has since been replaced by another.
+	subscription_id: Optional[str] = Field(None, max_length=255)
 
 
 # ---------------------------------------------------------------------------

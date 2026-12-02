@@ -948,6 +948,142 @@ describe('EpisodePage TTS config creation', () => {
     expect(saveBtn).toBeEnabled()
   })
 
+  it('does not offer ElevenLabs on a plan without premium voices', async () => {
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => Promise.resolve({
+        ok: true,
+        json: async () => ({
+          subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+          usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+          features: { tts_providers: ['openai', 'edge'] },
+        }),
+      })
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    expect(await screen.findByText(/premium elevenlabs voices come with the creator and pro plans/i)).toBeInTheDocument()
+    await userEvent.click(screen.getByLabelText(/select tts provider/i))
+    const option = await screen.findByRole('option', { name: 'ElevenLabs (Creator and Pro plans)' })
+    expect(option).toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it('drops an earlier plan\'s voice limits when a later plan read fails', async () => {
+    let planReads = 0
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => {
+        planReads += 1
+        // Free on the first open; the read fails after an upgrade elsewhere.
+        if (planReads > 1) return Promise.resolve({ ok: false, json: async () => ({}) })
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+            usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+            features: { tts_providers: ['openai', 'edge'] },
+          }),
+        })
+      }
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    expect(await screen.findByText(/premium elevenlabs voices come with the creator and pro plans/i)).toBeInTheDocument()
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument())
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await waitFor(() => expect(planReads).toBe(2))
+    await waitFor(() =>
+      expect(screen.queryByText(/premium elevenlabs voices come with the creator and pro plans/i)).not.toBeInTheDocument()
+    )
+  })
+
+  it('ignores a plan answer that lands after its dialog was closed', async () => {
+    const freePlan = {
+      subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+      usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+      features: { tts_providers: ['openai', 'edge'] },
+    }
+    const proPlan = { ...freePlan, subscription: { ...freePlan.subscription, tier: 'pro' }, features: { tts_providers: 'all' } }
+    let finishFreeBody: () => void = () => {}
+    let planReads = 0
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => {
+        planReads += 1
+        if (planReads === 1) {
+          // The first answer is Free, and its body stalls until the dialog has reopened.
+          return Promise.resolve({
+            ok: true,
+            json: () => new Promise((resolve) => { finishFreeBody = () => resolve(freePlan) }),
+          })
+        }
+        return Promise.resolve({ ok: true, json: async () => proPlan })
+      }
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await waitFor(() => expect(planReads).toBe(1))
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument())
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await waitFor(() => expect(planReads).toBe(2))
+
+    await act(async () => {
+      finishFreeBody()
+    })
+
+    expect(screen.queryByText(/premium elevenlabs voices come with the creator and pro plans/i)).not.toBeInTheDocument()
+  })
+
+  it('keeps an ElevenLabs pick but blocks saving it when a late plan answer leaves it out', async () => {
+    let answerPlan: (value: unknown) => void = () => {}
+    const planAnswer = new Promise((resolve) => {
+      answerPlan = resolve
+    })
+    global.fetch = withOverride(
+      mockEpisodeFetchRouter(),
+      (url) => url === '/api/proxy/billing/subscription',
+      () => planAnswer
+    )
+    render(<EpisodePage />)
+    await screen.findByText('Test Episode')
+
+    await userEvent.click(screen.getByRole('button', { name: /tts settings/i }))
+    await userEvent.type(screen.getByLabelText('Name'), 'My ElevenLabs Config')
+    await userEvent.click(screen.getByLabelText(/select tts provider/i))
+    await userEvent.click(await screen.findByText('ElevenLabs'))
+    await userEvent.type(screen.getByLabelText('Voice 1 ID'), 'voice-1')
+    await userEvent.type(screen.getByLabelText('Voice 2 ID'), 'voice-2')
+    expect(screen.getByRole('button', { name: 'Save Configuration' })).toBeEnabled()
+
+    await act(async () => {
+      answerPlan({
+        ok: true,
+        json: async () => ({
+          subscription: { tier: 'free', status: 'active', renewal_date: null, auto_renew: true, stripe_subscription_id: null },
+          usage: { minutes_used: 0, minutes_reserved: 0, minutes_limit: 20 },
+          features: { tts_providers: ['openai', 'edge'] },
+        }),
+      })
+    })
+
+    expect(await screen.findByText(/premium elevenlabs voices come with the creator and pro plans/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save Configuration' })).toBeDisabled()
+    // Nothing the user typed is thrown away.
+    expect(screen.getByLabelText('Voice 1 ID')).toHaveValue('voice-1')
+  })
+
   it('saves a new ElevenLabs TTS configuration with voice IDs', async () => {
     const fetchMock = withOverride(
       mockEpisodeFetchRouter(),

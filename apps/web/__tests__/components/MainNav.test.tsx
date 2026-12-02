@@ -60,7 +60,7 @@ describe('MainNav', () => {
     })
     render(<MainNav />)
     expect(screen.getByRole('navigation', { name: /main navigation/i })).toBeInTheDocument()
-    expect(screen.getByText('Podcastfy Studio')).toBeInTheDocument()
+    expect(screen.getByText('Podcast Studio Hub')).toBeInTheDocument()
   })
 
   it('renders user menu button with aria-label', () => {
@@ -157,7 +157,7 @@ describe('MainNav', () => {
       status: 'authenticated',
     })
     render(<MainNav />)
-    const link = screen.getByRole('link', { name: /podcastfy studio/i })
+    const link = screen.getByRole('link', { name: /podcast studio hub/i })
     expect(link).toHaveAttribute('href', '/dashboard')
   })
 

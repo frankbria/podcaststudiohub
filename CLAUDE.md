@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Podcastfy Studio Hub** is a multi-tenant SaaS platform for AI-generated podcasts: an in-repo
+**Podcast Studio Hub** (repo name `podcaststudiohub`; formerly Podcastfy Studio Hub) is a multi-tenant SaaS platform for AI-generated podcasts: an in-repo
 generation engine (`apps/api/src/engine/`, see below) inside a full web application: user accounts,
 projects/episodes, async generation, multi-tenant data isolation, and platform distribution. It began
 as a wrapper around the open-source [Podcastfy](https://github.com/souzatharsis/podcastfy) package;

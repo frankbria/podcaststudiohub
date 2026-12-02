@@ -42,6 +42,46 @@ describe('LoginPage', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
+  it('opens the plan page for a plan picked before signing up', async () => {
+    window.history.replaceState({}, '', '/login?registered=true&plan=creator')
+    mockSignIn.mockResolvedValue({ ok: true })
+
+    render(<LoginPage />)
+    // The banner flag is cleared; the pick stays in the URL so a reload keeps it.
+    expect(window.location.search).toBe('?plan=creator')
+    await fillAndSubmit()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?plan=creator'))
+  })
+
+  it('keeps a plan picked on the pricing page on the sign-up link', () => {
+    window.history.replaceState({}, '', '/login?plan=pro')
+
+    render(<LoginPage />)
+
+    expect(screen.getByRole('link', { name: 'Sign up' })).toHaveAttribute('href', '/signup?plan=pro')
+  })
+
+  it('returns to the page the sign-in was asked from', async () => {
+    window.history.replaceState({}, '', '/login?callbackUrl=%2Fbilling%3Fcheckout%3Dsuccess')
+    mockSignIn.mockResolvedValue({ error: null })
+
+    render(<LoginPage />)
+    await fillAndSubmit()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/billing?checkout=success'))
+  })
+
+  it('ignores a return address on another site', async () => {
+    window.history.replaceState({}, '', '/login?callbackUrl=%2F%2Fevil.example')
+    mockSignIn.mockResolvedValue({ error: null })
+
+    render(<LoginPage />)
+    await fillAndSubmit()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/dashboard'))
+  })
+
   it('redirects to /dashboard on successful sign-in', async () => {
     mockSignIn.mockResolvedValue({ error: null })
 

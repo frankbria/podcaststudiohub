@@ -13,7 +13,7 @@ const nunitoSans = Nunito_Sans({
 });
 
 export const metadata: Metadata = {
-  title: "Podcastfy Studio",
+  title: "Podcast Studio Hub",
   description: "AI-powered podcast generation platform",
 };
 

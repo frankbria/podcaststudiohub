@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { chosenPlanId } from "@/lib/plans"
+import { safeCallbackPath } from "@/lib/safe-callback"
 
 export default function LoginPage() {
   const router = useRouter()
@@ -29,9 +31,18 @@ export default function LoginPage() {
   if (!registered && searchParams.get("registered") === "true") {
     setRegistered(true)
   }
+  // A paid plan picked on the pricing page, latched the same way so clearing
+  // the query string doesn't drop it; sign-in then opens the plan page.
+  const [plan, setPlan] = useState<string | null>(null)
+  const planParam = chosenPlanId(searchParams.get("plan"))
+  if (planParam !== null && plan !== planParam) {
+    setPlan(planParam)
+  }
   useEffect(() => {
-    if (registered) window.history.replaceState({}, "", window.location.pathname)
-  }, [registered])
+    // Keep a plan picked on the pricing page in the URL, so a reload before
+    // signing in still lands on the plan page.
+    if (registered) window.history.replaceState({}, "", plan ? `${window.location.pathname}?plan=${plan}` : window.location.pathname)
+  }, [registered, plan])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -48,7 +59,10 @@ export default function LoginPage() {
       if (result?.error) {
         setError("Invalid email or password")
       } else {
-        router.push("/dashboard")
+        // A plan picked on the pricing page wins, then the page the visitor
+        // was sent here from, then the dashboard.
+        const callback = safeCallbackPath(searchParams.get("callbackUrl"))
+        router.push(plan ? `/billing?plan=${plan}` : callback ?? "/dashboard")
       }
     } catch {
       setError("An error occurred. Please try again.")
@@ -61,7 +75,7 @@ export default function LoginPage() {
     <main id="main-content" className="min-h-screen flex items-center justify-center bg-background">
       <Card className="w-full max-w-md">
         <CardHeader>
-          <CardTitle>Podcastfy Studio</CardTitle>
+          <CardTitle>Podcast Studio Hub</CardTitle>
           <CardDescription>Sign in to your account</CardDescription>
         </CardHeader>
         <CardContent>
@@ -111,8 +125,13 @@ export default function LoginPage() {
             </Button>
             <div className="text-center text-sm text-muted-foreground">
               Don&apos;t have an account?{" "}
-              <Link href="/signup" className="text-primary hover:underline">
+              <Link href={plan ? `/signup?plan=${plan}` : "/signup"} className="text-primary hover:underline">
                 Sign up
+              </Link>
+            </div>
+            <div className="text-center text-sm">
+              <Link href="/pricing" className="text-muted-foreground hover:underline">
+                See plans and pricing
               </Link>
             </div>
           </form>

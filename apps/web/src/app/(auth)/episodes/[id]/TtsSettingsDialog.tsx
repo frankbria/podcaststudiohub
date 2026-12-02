@@ -1,6 +1,7 @@
 "use client"
 
 import type { ChangeEvent } from "react"
+import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -101,6 +102,10 @@ export interface TtsSettingsDialogProps {
   onVoice2Change: (value: string) => void
   saving: boolean
   canSave: boolean
+  /** False when the user's plan does not include premium (ElevenLabs) voices. */
+  premiumVoicesAllowed: boolean
+  /** Allowance minutes a premium-voice minute draws; null until loaded. */
+  premiumMultiplier: number | null
   onSave: () => void
   onApply: () => void
 }
@@ -153,11 +158,26 @@ export function TtsSettingsDialog(props: TtsSettingsDialogProps) {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="openai">OpenAI</SelectItem>
-                  <SelectItem value="elevenlabs">ElevenLabs</SelectItem>
+                  <SelectItem value="elevenlabs" disabled={!props.premiumVoicesAllowed}>
+                    {props.premiumVoicesAllowed ? "ElevenLabs" : "ElevenLabs (Creator and Pro plans)"}
+                  </SelectItem>
                   <SelectItem value="edge">Edge TTS (Free)</SelectItem>
                 </SelectContent>
               </Select>
             </div>
+            {!props.premiumVoicesAllowed && (
+              <p className="text-xs text-muted-foreground">
+                Premium ElevenLabs voices come with the Creator and Pro plans.{" "}
+                <Link href="/billing" className="text-primary hover:underline">
+                  See plans
+                </Link>
+              </p>
+            )}
+            {provider === "elevenlabs" && props.premiumMultiplier !== null && (
+              <p className="text-xs text-muted-foreground">
+                Each minute of ElevenLabs audio counts as {props.premiumMultiplier} minutes of your plan.
+              </p>
+            )}
             {voiceFields}
             <Button
               onClick={props.onSave}

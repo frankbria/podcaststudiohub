@@ -1,5 +1,10 @@
 const nextJest = require('next/jest')
 
+// Run in a zone that isn't UTC, so a date read in the wrong zone shows up as
+// a wrong day in tests instead of passing on a UTC machine. Set before the
+// workers start, which inherit it.
+process.env.TZ = 'America/Los_Angeles'
+
 /** @type {import('jest').Config} */
 const createJestConfig = nextJest({
   // Provide the path to your Next.js app to load next.config.js and .env files in your test environment

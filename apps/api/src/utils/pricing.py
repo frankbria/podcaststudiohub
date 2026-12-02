@@ -93,6 +93,37 @@ PRICING_TIERS: Dict[str, Dict[str, Any]] = {
 # price id in settings; Enterprise is sold by hand.
 PAID_SELF_SERVE_TIERS = ("creator", "pro")
 
+# Plans listed on the public pricing page, cheapest first.
+PUBLIC_TIERS = ("free",) + PAID_SELF_SERVE_TIERS
+
+
+def public_plans() -> list[Dict[str, Any]]:
+	"""The plan catalog the pricing page and the in-app plan page show.
+
+	Read from ``PRICING_TIERS`` so the pages can never drift from what the
+	backend enforces. Only limits the backend enforces are listed: minutes,
+	voices and storage. Concurrency, seats and distribution targets are not
+	enforced yet, so they are not advertised.
+	"""
+	plans = []
+	for tier in PUBLIC_TIERS:
+		config = PRICING_TIERS[tier]
+		features = config["features"]
+		providers = features["tts_providers"]
+		plans.append(
+			{
+				"id": tier,
+				"name": config["name"],
+				"price_monthly": config["price_monthly"],
+				"minutes_per_month": features["minutes_per_month"],
+				"premium_voices": providers == "all"
+				or any(p in providers for p in PREMIUM_TTS_PROVIDERS),
+				"storage_gb": features["storage_gb"],
+			}
+		)
+	return plans
+
+
 # Minutes are a hard cap (generation is refused past it), so the only metered
 # overage is storage.
 OVERAGE_PRICING: Dict[str, float] = {

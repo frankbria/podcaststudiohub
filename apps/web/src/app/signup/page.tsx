@@ -2,15 +2,18 @@
 
 import { useState } from "react"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useRouter, useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { extractApiErrorDetail } from "@/lib/api-error"
+import { chosenPlanId } from "@/lib/plans"
 
 export default function SignupPage() {
   const router = useRouter()
+  // A paid plan picked on the pricing page; it's carried on to sign-in.
+  const plan = chosenPlanId(useSearchParams().get("plan"))
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [fullName, setFullName] = useState("")
@@ -38,7 +41,7 @@ export default function SignupPage() {
 
       // Registration successful, reset loading then redirect to login
       setLoading(false)
-      router.push("/login?registered=true")
+      router.push(plan ? `/login?registered=true&plan=${plan}` : "/login?registered=true")
       return
     } catch {
       setError("An error occurred. Please try again.")
@@ -51,7 +54,7 @@ export default function SignupPage() {
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle>Create Account</CardTitle>
-          <CardDescription>Sign up for Podcastfy Studio</CardDescription>
+          <CardDescription>Sign up for Podcast Studio Hub</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -108,8 +111,13 @@ export default function SignupPage() {
             </Button>
             <div className="text-center text-sm text-muted-foreground">
               Already have an account?{" "}
-              <Link href="/login" className="text-primary hover:underline">
+              <Link href={plan ? `/login?plan=${plan}` : "/login"} className="text-primary hover:underline">
                 Sign in
+              </Link>
+            </div>
+            <div className="text-center text-sm">
+              <Link href="/pricing" className="text-muted-foreground hover:underline">
+                See plans and pricing
               </Link>
             </div>
           </form>

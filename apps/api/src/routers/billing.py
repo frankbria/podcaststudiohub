@@ -11,12 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import get_db
 from ..middleware.auth import get_current_user
 from ..models import User
-from ..utils.pricing import get_tier_features, get_tier_limit
+from ..utils.pricing import PREMIUM_MINUTE_MULTIPLIER, get_tier_features, get_tier_limit, public_plans
 from ..schemas.billing import (
 	BillingOverviewResponse,
 	CheckoutRequest,
 	CheckoutResponse,
 	OverageCharges,
+	PlansResponse,
 	SubscriptionResponse,
 	SubscriptionUpdateRequest,
 	UsageDetailResponse,
@@ -25,6 +26,17 @@ from ..schemas.billing import (
 from ..services import billing_service, usage_service
 
 router = APIRouter(prefix="/billing", tags=["billing"])
+
+
+# ---------------------------------------------------------------------------
+# GET /billing/plans — public plan catalog (no sign-in)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/plans", response_model=PlansResponse)
+async def list_plans():
+	"""List the plans anyone can sign up for, for the public pricing page."""
+	return PlansResponse(plans=public_plans(), premium_minute_multiplier=PREMIUM_MINUTE_MULTIPLIER)
 
 
 # ---------------------------------------------------------------------------
@@ -98,16 +110,29 @@ async def update_subscription(
 	"""Upgrade, downgrade, or cancel subscription."""
 	if update_req.action == "cancel":
 		sub = await billing_service.cancel_subscription(
-			db, current_user.id, current_user.tenant_id, update_req.at_period_end
+			db,
+			current_user.id,
+			current_user.tenant_id,
+			update_req.at_period_end,
+			only_if_unpaid=update_req.only_if_unpaid,
+			expected_subscription_id=update_req.subscription_id,
+			# Sent as null, it says the page showed no Stripe subscription.
+			check_subscription="subscription_id" in update_req.model_fields_set,
 		)
-	elif update_req.action in ("upgrade", "downgrade"):
+	elif update_req.action in ("upgrade", "downgrade", "keep"):
 		if not update_req.tier:
 			raise HTTPException(
 				status_code=status.HTTP_400_BAD_REQUEST,
-				detail="tier is required for upgrade/downgrade actions",
+				detail="tier is required for upgrade/downgrade/keep actions",
 			)
 		sub = await billing_service.change_subscription_tier(
-			db, current_user.id, current_user.tenant_id, update_req.tier
+			db,
+			current_user.id,
+			current_user.tenant_id,
+			update_req.tier,
+			keep_only=update_req.action == "keep",
+			expected_subscription_id=update_req.subscription_id,
+			check_subscription="subscription_id" in update_req.model_fields_set,
 		)
 	else:
 		raise HTTPException(

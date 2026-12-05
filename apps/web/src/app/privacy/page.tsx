@@ -45,9 +45,9 @@ export default function PrivacyPage() {
           server logs; and error reports when something breaks.
         </li>
         <li>
-          <strong>Listener statistics:</strong> when people download your episodes from your RSS feed, we record
-          the app and device type, country, and a hashed form of the listener&apos;s IP address, so we can show
-          you download counts. We do not store listeners&apos; raw IP addresses for this.
+          <strong>Usage events:</strong> when you play, download or share an episode in the Service, we record the
+          event with your browser or app type, device type, country and a hashed form of your IP address, so we
+          can show you your episode statistics. We do not store raw IP addresses for this.
         </li>
       </ul>
 

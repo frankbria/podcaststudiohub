@@ -99,7 +99,7 @@ export default function PrivacyPage() {
       <p>
         We keep your account and content while your account is open. When you delete your account, we erase its
         records at once, and a background job removes its files and audio from storage shortly after, usually within
-        minutes. Copies can remain in our backups for up to 14 days, and in Stripe&apos;s billing records for as long
+        minutes. Copies can remain in our backups for up to 30 days, and in Stripe&apos;s billing records for as long
         as tax and accounting rules require.
         Server logs are kept only as long as we need them to run and secure the Service.
       </p>

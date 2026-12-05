@@ -39,6 +39,18 @@ describe('SignupPage', () => {
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login?plan=creator')
   })
 
+  it('tells people the terms and privacy policy apply before they sign up', () => {
+    render(<SignupPage />)
+
+    expect(screen.getByText(/by creating an account you agree to our/i)).toBeInTheDocument()
+    for (const link of screen.getAllByRole('link', { name: 'Terms of Service' })) {
+      expect(link).toHaveAttribute('href', '/terms')
+    }
+    for (const link of screen.getAllByRole('link', { name: 'Privacy Policy' })) {
+      expect(link).toHaveAttribute('href', '/privacy')
+    }
+  })
+
   it('links plainly to sign-in when no plan was picked', () => {
     render(<SignupPage />)
 

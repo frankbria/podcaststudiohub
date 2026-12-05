@@ -1,5 +1,6 @@
 import type { Metadata } from "next"
 import Link from "next/link"
+import { LegalLinks } from "@/components/legal/LegalPage"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { formatMonthlyPrice, planFeatures, type PlansResponse } from "@/lib/plans"
@@ -89,6 +90,7 @@ export default async function PricingPage() {
             Pricing could not be loaded right now. Please try again in a moment.
           </p>
         )}
+        <LegalLinks className="mt-12" />
       </div>
     </main>
   )

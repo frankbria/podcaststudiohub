@@ -2,6 +2,7 @@
 
 import { useState } from "react"
 import Link from "next/link"
+import { LegalLinks } from "@/components/legal/LegalPage"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -50,7 +51,7 @@ export default function SignupPage() {
   }
 
   return (
-    <main id="main-content" className="min-h-screen flex items-center justify-center bg-background">
+    <main id="main-content" className="min-h-screen flex flex-col items-center justify-center bg-background">
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle>Create Account</CardTitle>
@@ -106,6 +107,17 @@ export default function SignupPage() {
                 {error}
               </div>
             )}
+            <p className="text-xs text-muted-foreground">
+              By creating an account you agree to our{" "}
+              <Link href="/terms" className="text-primary hover:underline">
+                Terms of Service
+              </Link>{" "}
+              and{" "}
+              <Link href="/privacy" className="text-primary hover:underline">
+                Privacy Policy
+              </Link>
+              .
+            </p>
             <Button type="submit" className="w-full" disabled={loading}>
               {loading ? "Creating account..." : "Sign Up"}
             </Button>
@@ -123,6 +135,7 @@ export default function SignupPage() {
           </form>
         </CardContent>
       </Card>
+      <LegalLinks className="mt-6" />
     </main>
   )
 }

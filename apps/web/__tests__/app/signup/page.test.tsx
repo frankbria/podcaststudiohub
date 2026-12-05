@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import SignupPage from '@/app/signup/page'
 
@@ -42,7 +42,11 @@ describe('SignupPage', () => {
   it('tells people the terms and privacy policy apply before they sign up', () => {
     render(<SignupPage />)
 
-    expect(screen.getByText(/by creating an account you agree to our/i)).toBeInTheDocument()
+    const agreement = screen.getByText(/by creating an account you agree to our/i)
+    // The form's links open a new tab so a half-filled form survives a look at the terms.
+    for (const link of within(agreement).getAllByRole('link')) {
+      expect(link).toHaveAttribute('target', '_blank')
+    }
     for (const link of screen.getAllByRole('link', { name: 'Terms of Service' })) {
       expect(link).toHaveAttribute('href', '/terms')
     }

@@ -107,13 +107,14 @@ export default function SignupPage() {
                 {error}
               </div>
             )}
+            {/* New tab, so reading the terms does not wipe a half-filled form. */}
             <p className="text-xs text-muted-foreground">
               By creating an account you agree to our{" "}
-              <Link href="/terms" className="text-primary hover:underline">
+              <Link href="/terms" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
                 Terms of Service
               </Link>{" "}
               and{" "}
-              <Link href="/privacy" className="text-primary hover:underline">
+              <Link href="/privacy" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
                 Privacy Policy
               </Link>
               .

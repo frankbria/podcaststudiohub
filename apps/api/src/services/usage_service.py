@@ -352,6 +352,10 @@ async def reserve_generation_minutes(
 				),
 			)
 	episode.reserved_minutes = minutes
+	# A new run: what the last run billed is settled (kept if it finished,
+	# refunded if it failed), so a failure of this run refunds only its own.
+	episode.billed_minutes = None
+	episode.billed_period_start = None
 	return folded
 
 

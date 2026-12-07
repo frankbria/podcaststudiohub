@@ -16,6 +16,7 @@ from sqlalchemy import select
 from src.database import SyncSessionLocal
 from src.models.episode import Episode
 from src.models.storage_deletion_outbox import StorageDeletionOutbox
+from src.tasks.minute_metering import refund_billed_minutes
 from src.tasks.retry_utils import calculate_backoff
 from src.tasks.rss_refresh import refresh_project_rss_feed
 from src.tasks.s3_upload import _cleanup_temp_file
@@ -24,6 +25,12 @@ from src.worker import celery_app
 logger = logging.getLogger(__name__)
 
 _QUEUE_ORPHAN_ATTEMPTS = 3
+
+# Workflow stages whose failure leaves a billed run with nothing to play: the
+# audio was made (and billed) but never stored. Distribution runs after the
+# upload, so its audio exists and stays billed. generate_podcast refunds in its
+# own failure path, which knows whether the audio was already handed on.
+_REFUNDED_ON_FAILURE = frozenset({"merge_audio_snippets", "upload_to_s3"})
 
 
 def _queue_orphaned_storage(
@@ -93,6 +100,7 @@ def _update_episode(
 	episode_id: str,
 	updates: Dict[str, Any],
 	progress_updates: Optional[Dict[str, Any]] = None,
+	refund_minutes: bool = False,
 ) -> bool:
 	"""
 	Fetch an Episode from the database and apply updates atomically.
@@ -101,6 +109,8 @@ def _update_episode(
 		episode_id: UUID string of the episode to update.
 		updates: Dict of Episode column name → new value.
 		progress_updates: Dict merged into Episode.generation_progress JSONB.
+		refund_minutes: Also refund the minutes the current run billed, in the
+			same transaction (a run that failed with no audio to show for it).
 
 	Returns:
 		True if the episode was found and updated, False otherwise.
@@ -119,6 +129,9 @@ def _update_episode(
 				current_progress = dict(episode.generation_progress or {})
 				current_progress.update(progress_updates)
 				episode.generation_progress = current_progress
+
+			if refund_minutes:
+				refund_billed_minutes(db, episode_id)
 
 			db.commit()
 			return True
@@ -389,6 +402,8 @@ def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) ->
 				)
 				current_progress["completed_at"] = _utcnow_iso()
 				episode.generation_progress = current_progress
+				# Billed when the audio was made, but there is nothing to play.
+				refund_billed_minutes(db, episode_id)
 				db.commit()
 				logger.error(
 					"Episode %s reached on_workflow_complete with no s3_url; "
@@ -509,6 +524,7 @@ def on_workflow_failure(
 			"error_message": error_message,
 			"failed_at": _utcnow_iso(),
 		},
+		refund_minutes=task_name in _REFUNDED_ON_FAILURE,
 	)
 	if updated:
 		logger.error(

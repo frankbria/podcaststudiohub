@@ -644,7 +644,22 @@ async def change_subscription_tier(
 			change["proration_behavior"] = "always_invoice"
 			change["payment_behavior"] = "error_if_incomplete"
 		else:
-			# A downgrade's unused time becomes a credit on the next invoice.
+			# A downgrade's unused time becomes a credit on the next invoice, so
+			# it is only offered on time that has been paid for: with a bill
+			# still owed, the credit would be for time the customer never paid.
+			try:
+				owes = _owes_an_invoice(stripe_sub)
+			except _stripe_error_class() as exc:
+				logger.warning("Reading invoices for user %s failed in Stripe: %s", user_id, exc)
+				raise HTTPException(
+					status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+					detail=_BILLING_UNREACHABLE,
+				) from exc
+			if owes:
+				raise HTTPException(
+					status_code=status.HTTP_402_PAYMENT_REQUIRED,
+					detail="Your subscription has an unpaid invoice. Settle it before changing plans.",
+				)
 			change["proration_behavior"] = "create_prorations"
 		try:
 			updated = _as_dict(
@@ -683,6 +698,29 @@ async def change_subscription_tier(
 	await db.commit()
 	await db.refresh(sub)
 	return sub
+
+
+# Invoices that are owed (open) or about to be (draft, finalized within the hour).
+_OWED_INVOICE_STATUSES = ("open", "draft")
+
+
+def _owes_an_invoice(stripe_sub: dict[str, Any]) -> bool:
+	"""Whether the subscription has a bill with money still due on it.
+
+	``past_due`` says so outright; otherwise any open or draft invoice with an
+	amount due counts (a renewal not yet attempted is still ``active``). A
+	read failure propagates.
+	"""
+	if stripe_sub.get("status") == "past_due":
+		return True
+	subscription_id = stripe_sub.get("id")
+	if not subscription_id:
+		return False
+	return any(
+		(invoice.get("amount_due") or 0) > 0
+		for invoice_status in _OWED_INVOICE_STATUSES
+		for invoice in _list_invoices(subscription_id, status=invoice_status)
+	)
 
 
 def _latest_invoice_of(stripe_sub: dict[str, Any]) -> tuple[str | None, str | None]:

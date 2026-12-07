@@ -33,7 +33,7 @@ from src.services.content_extraction_service import ContentExtractionService
 from src.tasks.callbacks import _update_episode, _utcnow_iso, _queue_orphaned_storage
 from src.tasks.content_review import episode_held_for_review
 from src.tasks.idempotency import acquire_generation_lock, release_generation_lock
-from src.tasks.minute_metering import bill_generation_minutes
+from src.tasks.minute_metering import bill_generation_minutes, refund_billed_minutes
 from src.tasks.progress import BestEffortProgressTask
 from src.tasks.script_cache import load_run, save_run
 from src.tasks.rss_refresh import refresh_project_rss_feed
@@ -431,14 +431,18 @@ def _run_native_engine(
     _record_screening(episode_id, script, sources, distribution_requested)
     _record_quality_metrics(episode_id, script)
 
-    # Stage 3: Audio Synthesis (66-100%)
-    _report_progress(task, episode_id, 'audio', 66, 'Synthesizing audio...')
-    audio_path = synthesise(tts_provider, script, tts_config, Path(run_dir))
+    # The transcript is stored before the voice is paid for: a storage failure
+    # retries the whole task, and the retry reuses the script (_paid_script)
+    # but would buy the audio again if it had already been made.
     transcript_path = persist_transcript(script, user_id, episode_id)
     # Recorded on the row immediately, not left for finalize: if the episode is
     # deleted while generation is still running, or finalize fails for good,
     # the delete flows can only queue a transcript the row already names.
     _update_episode(episode_id, {"transcript_path": transcript_path})
+
+    # Stage 3: Audio Synthesis (66-100%)
+    _report_progress(task, episode_id, 'audio', 66, 'Synthesizing audio...')
+    audio_path = synthesise(tts_provider, script, tts_config, Path(run_dir))
     return str(audio_path), transcript_path, tts_provider
 
 
@@ -712,7 +716,8 @@ def _finalize_or_fall_back(episode_id: str, generation_result: Dict[str, Any]) -
 
 
 def _fail_on_soft_timeout(
-    task: Task, episode_id: str, task_id: str, run_dir: Optional[str], lock_held: bool
+    task: Task, episode_id: str, task_id: str, run_dir: Optional[str], lock_held: bool,
+    handed_off: bool = False,
 ) -> Dict[str, Any]:
     # Hit the soft time limit (e.g. a long-form run exceeding the ceiling).
     # SoftTimeLimitExceeded subclasses BaseException, so it bypasses the broad
@@ -731,6 +736,9 @@ def _fail_on_soft_timeout(
             "error_message": msg,
             "failed_at": _utcnow_iso(),
         },
+        # Once the audio is handed to finalization, that path decides whether
+        # the run failed; refunding here could free minutes for a run it completes.
+        refund_minutes=not handed_off,
     )
     task.update_state(
         state='FAILURE',
@@ -755,7 +763,7 @@ def _fail_on_soft_timeout(
 
 def _retry_or_fail(
     task: Task, e: Exception, episode_id: str, task_id: str,
-    run_dir: Optional[str], lock_held: bool,
+    run_dir: Optional[str], lock_held: bool, handed_off: bool = False,
 ) -> None:
     """Retry the task, or record the permanent failure; always raises."""
     logger.warning(
@@ -786,6 +794,9 @@ def _retry_or_fail(
                 "error_message": f"Generation failed after retries: {e}",
                 "failed_at": _utcnow_iso(),
             },
+            # A run that failed before its audio was handed on has nothing to
+            # play; after that, finalization decides (see _fail_on_soft_timeout).
+            refund_minutes=not handed_off,
         )
         if lock_held:
             release_generation_lock(episode_id, task_id)
@@ -858,6 +869,7 @@ def generate_podcast_task(
     task_id = self.request.id or "unknown"
     lock_held = False
     run_dir: Optional[str] = None
+    handed_off = False
 
     try:
         skipped = _claim_generation(episode_id, task_id, self.request.retries)
@@ -902,14 +914,15 @@ def generate_podcast_task(
             enable_distribution=enable_distribution,
             platforms=platforms,
         )
+        handed_off = True
         release_generation_lock(episode_id, task_id)
         return generation_result
 
     except SoftTimeLimitExceeded:
-        return _fail_on_soft_timeout(self, episode_id, task_id, run_dir, lock_held)
+        return _fail_on_soft_timeout(self, episode_id, task_id, run_dir, lock_held, handed_off)
 
     except Exception as e:  # noqa: BLE001 — this is the task's retry classification point; every failure must resolve to retry-or-permanent-failed so the episode never stays 'queued'
-        _retry_or_fail(self, e, episode_id, task_id, run_dir, lock_held)
+        _retry_or_fail(self, e, episode_id, task_id, run_dir, lock_held, handed_off)
 
 
 @celery_app.task(
@@ -1035,6 +1048,8 @@ def finalize_episode_generation_task(
                         "stage": "failed",
                         "error_message": f"S3 upload failed: {error_msg}",
                     }
+                    # Billed when the audio was made; nothing reached storage.
+                    refund_billed_minutes(db, episode_id)
                     db.commit()
                     return {"status": "failed", "error": error_msg}
             else:
@@ -1157,6 +1172,7 @@ def finalize_episode_generation_task(
                             "stage": "failed",
                             "error_message": f"Finalization error: {str(e)}",
                         }
+                        refund_billed_minutes(db, episode_id)
                         db.commit()
                 except Exception as db_err:  # noqa: BLE001 — this is the last-resort status write; if the DB is unreachable the original error must still propagate rather than be masked by the cleanup's
                     logger.error(f"Failed to update episode status after error: {db_err}")

@@ -1010,6 +1010,91 @@ class TestChangeSubscriptionTier:
 		assert sub.tier == "creator"
 
 	@pytest.mark.asyncio
+	async def test_with_stripe_a_past_due_downgrade_is_refused_without_credit(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""Billing gap (Dec 2026): a downgrade's proration credit would pay back
+		time the customer never paid for."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, sub = await _paid_user(test_db, client, bs, "cus_pd", "sub_pd", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_pd", "status": "past_due", "items": {"data": [{"id": "si_1"}]},
+		}
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert exc.value.status_code == 402
+		assert "unpaid invoice" in exc.value.detail
+		bs._stripe_module.Subscription.modify.assert_not_called()
+		await test_db.refresh(sub)
+		assert sub.tier == "pro"
+
+	@pytest.mark.asyncio
+	@pytest.mark.parametrize("owed_status", ["open", "draft"])
+	async def test_with_stripe_a_downgrade_with_a_bill_owed_is_refused(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch, owed_status: str
+	) -> None:
+		"""A renewal not yet attempted leaves the subscription "active"."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_ow", "sub_ow", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_ow", "status": "active", "items": {"data": [{"id": "si_1"}]},
+		}
+
+		def invoices(**filters):
+			if filters.get("status") == owed_status:
+				return {"data": [{"id": "in_owed", "amount_due": 4900}]}
+			return {"data": []}
+
+		bs._stripe_module.Invoice.list.side_effect = invoices
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert exc.value.status_code == 402
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_a_paid_up_downgrade_still_gets_its_credit(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		"""An invoice with nothing due (a $0 draft) is not a bill owed."""
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_pu", "sub_pu", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_pu", "status": "active", "items": {"data": [{"id": "si_1"}]},
+		}
+		bs._stripe_module.Invoice.list.side_effect = lambda **filters: (
+			{"data": [{"id": "in_zero", "amount_due": 0}]}
+			if filters.get("status") == "draft" else {"data": []}
+		)
+
+		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert bs._stripe_module.Subscription.modify.call_args.kwargs["proration_behavior"] == (
+			"create_prorations"
+		)
+		assert sub.tier == "creator"
+
+	@pytest.mark.asyncio
+	async def test_with_stripe_a_downgrade_is_503_when_invoices_cannot_be_read(
+		self, test_db, client, monkeypatch: pytest.MonkeyPatch
+	) -> None:
+		bs = _enable_fake_stripe_sdk(monkeypatch)
+		user_id, tenant_id, _ = await _paid_user(test_db, client, bs, "cus_ir", "sub_ir", "pro")
+		bs._stripe_module.Subscription.retrieve.return_value = {
+			"id": "sub_ir", "status": "active", "items": {"data": [{"id": "si_1"}]},
+		}
+		bs._stripe_module.Invoice.list.side_effect = bs._stripe_module.error.StripeError("timeout")
+
+		with pytest.raises(HTTPException) as exc:
+			await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")
+
+		assert exc.value.status_code == 503
+		bs._stripe_module.Subscription.modify.assert_not_called()
+
+	@pytest.mark.asyncio
 	async def test_with_stripe_moving_to_free_cancels_at_period_end(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch
 	) -> None:

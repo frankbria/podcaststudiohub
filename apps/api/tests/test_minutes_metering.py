@@ -549,7 +549,7 @@ def test_the_worker_retries_a_failed_usage_write(monkeypatch):
 	from src.tasks import podcast_generation as pg
 	calls = []
 
-	def flaky(episode_id, duration, provider):
+	def flaky(episode_id, duration, provider, run_id):
 		calls.append(provider)
 		if len(calls) < 3:
 			raise RuntimeError("database blip")
@@ -558,7 +558,7 @@ def test_the_worker_retries_a_failed_usage_write(monkeypatch):
 	monkeypatch.setattr(pg, "bill_generation_minutes", flaky)
 	monkeypatch.setattr(pg.time, "sleep", lambda _s: None)
 
-	pg._bill_minutes("episode", 200.0, "openai")
+	pg._bill_minutes("episode", 200.0, "openai", "run-1")
 
 	assert calls == ["openai"] * 3
 
@@ -573,7 +573,7 @@ def test_a_usage_write_that_keeps_failing_leaves_the_hold_and_keeps_the_audio(mo
 	monkeypatch.setattr(pg, "bill_generation_minutes", broken)
 	monkeypatch.setattr(pg.time, "sleep", lambda _s: None)
 
-	pg._bill_minutes("episode", 200.0, "elevenlabs")  # does not raise
+	pg._bill_minutes("episode", 200.0, "elevenlabs", "run-1")  # does not raise
 
 	assert "hold stays counted" in caplog.text
 
@@ -610,16 +610,20 @@ def test_the_worker_does_not_check_a_run_with_no_hold():
 # ---------------------------------------------------------------------------
 
 
+# The generation task that billed; a refund names it.
+RUN = "run-1"
+
+
 def _billed(episode_id):
 	with SyncSessionLocal() as db:
 		episode = db.get(Episode, uuid.UUID(episode_id))
-		return episode.billed_minutes, episode.billed_period_start
+		return episode.billed_minutes, episode.billed_period_start, episode.billed_run_id
 
 
-def _refund(episode_id):
+def _refund(episode_id, run_id=RUN):
 	from src.tasks.minute_metering import refund_billed_minutes
 	with SyncSessionLocal() as db:
-		refunded = refund_billed_minutes(db, episode_id)
+		refunded = refund_billed_minutes(db, episode_id, run_id)
 		db.commit()
 	return refunded
 
@@ -628,20 +632,20 @@ def test_billing_records_what_the_run_billed(held_episode):
 	from src.tasks.minute_metering import bill_generation_minutes
 	_, episode_id = held_episode
 
-	bill_generation_minutes(episode_id, 61.0, "openai")
+	bill_generation_minutes(episode_id, 61.0, "openai", RUN)
 
-	assert _billed(episode_id) == (2, _current_period_dates()[0])
+	assert _billed(episode_id) == (2, _current_period_dates()[0], RUN)
 
 
 def test_a_refund_takes_back_the_runs_minutes_once(held_episode):
 	from src.tasks.minute_metering import bill_generation_minutes
 	user_id, episode_id = held_episode
-	bill_generation_minutes(episode_id, 750.0, "elevenlabs")
+	bill_generation_minutes(episode_id, 750.0, "elevenlabs", RUN)
 	assert _minutes_used(user_id) == 52
 
 	assert _refund(episode_id) == 52
 	assert _minutes_used(user_id) == 0
-	assert _billed(episode_id) == (None, None)
+	assert _billed(episode_id) == (None, None, None)
 
 	# A second failure write for the same run refunds nothing more.
 	assert _refund(episode_id) == 0
@@ -651,7 +655,7 @@ def test_a_refund_takes_back_the_runs_minutes_once(held_episode):
 def test_a_refund_never_takes_usage_below_zero(held_episode):
 	from src.tasks.minute_metering import bill_generation_minutes
 	user_id, episode_id = held_episode
-	bill_generation_minutes(episode_id, 61.0, "openai")
+	bill_generation_minutes(episode_id, 61.0, "openai", RUN)
 	period_start, _ = _current_period_dates()
 	with SyncSessionLocal() as db:
 		db.execute(
@@ -671,10 +675,23 @@ def test_a_run_that_was_never_billed_refunds_nothing(held_episode):
 	assert _minutes_used(user_id) is None
 
 
+@pytest.mark.parametrize("run_id", ["an-earlier-run", None])
+def test_a_refund_for_another_run_takes_nothing(held_episode, run_id):
+	"""A late or redelivered callback from an earlier run, or one that names
+	no run, must never refund the run that billed."""
+	from src.tasks.minute_metering import bill_generation_minutes
+	user_id, episode_id = held_episode
+	bill_generation_minutes(episode_id, 61.0, "openai", RUN)
+
+	assert _refund(episode_id, run_id) == 0
+	assert _minutes_used(user_id) == 2
+	assert _billed(episode_id) == (2, _current_period_dates()[0], RUN)
+
+
 def _billed_episode(held_episode):
 	from src.tasks.minute_metering import bill_generation_minutes
 	user_id, episode_id = held_episode
-	bill_generation_minutes(episode_id, 61.0, "openai")
+	bill_generation_minutes(episode_id, 61.0, "openai", RUN)
 	assert _minutes_used(user_id) == 2
 	return user_id, episode_id
 
@@ -698,7 +715,7 @@ def test_a_failed_upload_in_finalize_refunds_the_run(held_episode, tmp_path):
 			episode_id=episode_id,
 			generation_result={
 				"status": "success", "audio_file_path": str(audio),
-				"duration_seconds": 61.0, "file_size_bytes": 3,
+				"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
 			},
 		)
 
@@ -723,7 +740,7 @@ def test_a_successful_upload_keeps_the_bill(held_episode, tmp_path):
 			episode_id=episode_id,
 			generation_result={
 				"status": "success", "audio_file_path": str(audio),
-				"duration_seconds": 61.0, "file_size_bytes": 3,
+				"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
 			},
 		)
 
@@ -737,11 +754,26 @@ def test_a_workflow_stage_failing_before_the_audio_is_stored_refunds_the_run(hel
 	user_id, episode_id = _billed_episode(held_episode)
 
 	on_workflow_failure.run(
-		"task-id", exc=RuntimeError("boom"), episode_id=episode_id, task_name=task_name
+		"task-id", exc=RuntimeError("boom"), episode_id=episode_id, task_name=task_name,
+		run_id=RUN,
 	)
 
 	assert _status(episode_id) == "failed"
 	assert _minutes_used(user_id) == 0
+
+
+def test_a_redelivered_failure_from_an_earlier_run_keeps_the_new_runs_bill(held_episode):
+	"""An upload-failure callback redelivered after the customer regenerated
+	names the earlier run, so the new run's minutes stay billed."""
+	from src.tasks.callbacks import on_workflow_failure
+	user_id, episode_id = _billed_episode(held_episode)
+
+	on_workflow_failure.run(
+		"task-id", exc=RuntimeError("boom"), episode_id=episode_id,
+		task_name="upload_to_s3", run_id="an-earlier-run",
+	)
+
+	assert _minutes_used(user_id) == 2
 
 
 @pytest.mark.parametrize("task_name", ["distribute_to_platform:spotify", "generate_podcast"])
@@ -754,20 +786,43 @@ def test_other_workflow_failures_keep_the_bill(held_episode, task_name):
 
 	on_workflow_failure.run(
 		"task-id", exc=RuntimeError("boom"), episode_id=episode_id, task_name=task_name,
+		run_id=RUN,
 	)
 
 	assert _status(episode_id) == "failed"
 	assert _minutes_used(user_id) == 2
 
 
-def test_a_workflow_that_ends_without_an_upload_refunds_the_run(held_episode):
+def test_a_workflow_that_ends_without_a_recorded_upload_keeps_the_bill(held_episode):
+	"""The chain only completes after its upload stage succeeded, so the audio
+	is stored; only recording it failed. No credit for stored audio."""
 	from src.tasks.callbacks import on_workflow_complete
 	user_id, episode_id = _billed_episode(held_episode)
 
 	on_workflow_complete.run({"status": "success"}, episode_id=episode_id)
 
 	assert _status(episode_id) == "failed"
-	assert _minutes_used(user_id) == 0
+	assert _minutes_used(user_id) == 2
+
+
+def test_workflow_completion_records_an_upload_its_callback_has_not_yet(held_episode):
+	"""When the upload ends the chain, this callback can run before
+	on_upload_complete; the upload's own result is the object."""
+	from src.tasks.callbacks import on_workflow_complete
+	user_id, episode_id = _billed_episode(held_episode)
+
+	with patch("src.tasks.callbacks.refresh_project_rss_feed"):
+		on_workflow_complete.run(
+			{"status": "success", "s3_url": "https://s3/x", "s3_key": "podcasts/x"},
+			episode_id=episode_id,
+		)
+
+	with SyncSessionLocal() as db:
+		episode = db.get(Episode, uuid.UUID(episode_id))
+		assert (episode.generation_status, episode.s3_url, episode.s3_key) == (
+			"complete", "https://s3/x", "podcasts/x"
+		)
+	assert _minutes_used(user_id) == 2
 
 
 @pytest.mark.asyncio
@@ -779,7 +834,10 @@ async def test_starting_a_new_run_settles_what_the_last_one_billed(client, test_
 	await test_db.execute(
 		update(Episode)
 		.where(Episode.id == uuid.UUID(episode_id))
-		.values(generation_status="complete", billed_minutes=9, billed_period_start=date.today())
+		.values(
+			generation_status="complete", billed_minutes=9,
+			billed_period_start=date.today(), billed_run_id="an-earlier-run",
+		)
 		.execution_options(synchronize_session=False)
 	)
 	await test_db.flush()
@@ -788,11 +846,11 @@ async def test_starting_a_new_run_settles_what_the_last_one_billed(client, test_
 
 	assert resp.status_code == 202, resp.text
 	row = (await test_db.execute(
-		select(Episode.billed_minutes, Episode.billed_period_start)
+		select(Episode.billed_minutes, Episode.billed_period_start, Episode.billed_run_id)
 		.where(Episode.id == uuid.UUID(episode_id))
 		.execution_options(populate_existing=True)
 	)).one()
-	assert tuple(row) == (None, None)
+	assert tuple(row) == (None, None, None)
 
 
 @pytest.mark.parametrize("handed_off, refunded", [(False, True), (True, False)])
@@ -806,7 +864,7 @@ def test_a_generation_that_runs_out_of_retries_refunds_only_before_hand_off(
 
 	with pytest.raises(RuntimeError):
 		pg._retry_or_fail(
-			task, RuntimeError("boom"), episode_id, "task-id", None, False, handed_off
+			task, RuntimeError("boom"), episode_id, RUN, None, False, handed_off
 		)
 
 	assert _status(episode_id) == "failed"
@@ -818,7 +876,7 @@ def test_a_generation_soft_timeout_refunds_only_before_hand_off(held_episode, ha
 	from src.tasks import podcast_generation as pg
 	user_id, episode_id = _billed_episode(held_episode)
 
-	pg._fail_on_soft_timeout(MagicMock(), episode_id, "task-id", None, False, handed_off)
+	pg._fail_on_soft_timeout(MagicMock(), episode_id, RUN, None, False, handed_off)
 
 	assert _status(episode_id) == "failed"
 	assert _minutes_used(user_id) == (0 if refunded else 2)

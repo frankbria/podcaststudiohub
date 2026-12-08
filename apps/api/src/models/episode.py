@@ -51,6 +51,7 @@ class Episode(Base):
     # that fails after billing (its upload, say) is refunded (migration 023).
     billed_minutes = Column(Integer, nullable=True)
     billed_period_start = Column(Date, nullable=True)
+    billed_run_id = Column(Text, nullable=True)
     file_size_bytes = Column(BigInteger, nullable=True)
     transcript_path = Column(Text, nullable=True)
 

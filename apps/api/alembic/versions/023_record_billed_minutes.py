@@ -9,8 +9,11 @@ in which period:
 - episodes.billed_minutes: allowance minutes the current run billed; cleared
   when it is refunded and when a new run starts.
 - episodes.billed_period_start: the billing_usage period they were added to.
+- episodes.billed_run_id: the generation task that billed them. A failure
+  callback refunds only its own run, so a late or redelivered callback from
+  an earlier run can never refund a newer one.
 
-Both are nullable and additive, so the upgrade is safe on a live table.
+All three are nullable and additive, so the upgrade is safe on a live table.
 
 Revision ID: 023
 Revises: 022
@@ -32,8 +35,10 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     op.add_column('episodes', sa.Column('billed_minutes', sa.Integer(), nullable=True))
     op.add_column('episodes', sa.Column('billed_period_start', sa.Date(), nullable=True))
+    op.add_column('episodes', sa.Column('billed_run_id', sa.Text(), nullable=True))
 
 
 def downgrade() -> None:
+    op.drop_column('episodes', 'billed_run_id')
     op.drop_column('episodes', 'billed_period_start')
     op.drop_column('episodes', 'billed_minutes')

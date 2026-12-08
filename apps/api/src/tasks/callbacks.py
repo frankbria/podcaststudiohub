@@ -100,7 +100,7 @@ def _update_episode(
 	episode_id: str,
 	updates: Dict[str, Any],
 	progress_updates: Optional[Dict[str, Any]] = None,
-	refund_minutes: bool = False,
+	refund_run_id: Optional[str] = None,
 ) -> bool:
 	"""
 	Fetch an Episode from the database and apply updates atomically.
@@ -109,8 +109,9 @@ def _update_episode(
 		episode_id: UUID string of the episode to update.
 		updates: Dict of Episode column name → new value.
 		progress_updates: Dict merged into Episode.generation_progress JSONB.
-		refund_minutes: Also refund the minutes the current run billed, in the
-			same transaction (a run that failed with no audio to show for it).
+		refund_run_id: Also refund the minutes this run billed, in the same
+			transaction (a run that failed with no audio to show for it). Only
+			the run that billed is refunded; None refunds nothing.
 
 	Returns:
 		True if the episode was found and updated, False otherwise.
@@ -130,8 +131,7 @@ def _update_episode(
 				current_progress.update(progress_updates)
 				episode.generation_progress = current_progress
 
-			if refund_minutes:
-				refund_billed_minutes(db, episode_id)
+			refund_billed_minutes(db, episode_id, refund_run_id)
 
 			db.commit()
 			return True
@@ -365,6 +365,15 @@ def on_distribution_complete(
 		)
 
 
+def _is_successful_upload(result: Any) -> bool:
+	"""Whether a chain result is upload_to_s3_task's success dict."""
+	return (
+		isinstance(result, dict)
+		and result.get("status") == "success"
+		and bool(result.get("s3_url"))
+	)
+
+
 @celery_app.task(bind=True, name="on_workflow_complete")
 def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) -> None:
 	"""
@@ -385,6 +394,15 @@ def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) ->
 
 			current_progress = dict(episode.generation_progress or {})
 
+			# When the upload is the chain's last stage, this callback and
+			# on_upload_complete are both links of that task and run in either
+			# order. The upload's own result carries the object, so record it
+			# here rather than read a successful upload as a missing one.
+			if not episode.s3_url and _is_successful_upload(result):
+				episode.s3_url = result["s3_url"]
+				episode.s3_key = result.get("s3_key")
+				current_progress.update({"upload": "complete", "uploaded_at": _utcnow_iso()})
+
 			# An episode with no s3_url was never uploaded, so there is nothing to
 			# play and it must never reach 'complete' (#498). Every workflow
 			# includes the upload stage (build_generation_workflow always appends
@@ -402,8 +420,8 @@ def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) ->
 				)
 				current_progress["completed_at"] = _utcnow_iso()
 				episode.generation_progress = current_progress
-				# Billed when the audio was made, but there is nothing to play.
-				refund_billed_minutes(db, episode_id)
+				# No refund: the chain only reaches here after its upload stage
+				# succeeded, so the audio is stored; only recording it failed.
 				db.commit()
 				logger.error(
 					"Episode %s reached on_workflow_complete with no s3_url; "
@@ -480,6 +498,7 @@ def on_workflow_failure(
 	traceback: Any = None,
 	episode_id: str = "",
 	task_name: str = "unknown",
+	run_id: Optional[str] = None,
 ) -> None:
 	"""
 	Error callback fired when any task in the workflow fails.
@@ -501,6 +520,8 @@ def on_workflow_failure(
 		traceback: Full traceback string.
 		episode_id: UUID string of the episode.
 		task_name: Human-readable name of the task that failed.
+		run_id: The generation task that billed this workflow's run. A stage
+			failing before the audio is stored refunds that run, and only it.
 	"""
 	if exc is None and task_id:
 		# Old-style errback: pull the failure detail from the result backend so
@@ -524,7 +545,7 @@ def on_workflow_failure(
 			"error_message": error_message,
 			"failed_at": _utcnow_iso(),
 		},
-		refund_minutes=task_name in _REFUNDED_ON_FAILURE,
+		refund_run_id=run_id if task_name in _REFUNDED_ON_FAILURE else None,
 	)
 	if updated:
 		logger.error(

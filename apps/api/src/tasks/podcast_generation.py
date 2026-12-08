@@ -484,7 +484,7 @@ def _paid_script(task: Task, episode_id: str, text_content, urls, conversation_c
 _BILLING_ATTEMPTS = 3
 
 
-def _bill_minutes(episode_id: str, duration_seconds: float, provider: str) -> None:
+def _bill_minutes(episode_id: str, duration_seconds: float, provider: str, run_id: str) -> None:
     """Bill the finished audio against the owner's plan (pricing review, 2026-11-30).
 
     A failed usage write never discards the paid-for audio. It is retried a
@@ -494,7 +494,7 @@ def _bill_minutes(episode_id: str, duration_seconds: float, provider: str) -> No
     """
     for attempt in range(1, _BILLING_ATTEMPTS + 1):
         try:
-            bill_generation_minutes(episode_id, duration_seconds, provider)
+            bill_generation_minutes(episode_id, duration_seconds, provider, run_id)
             return
         except Exception:  # noqa: BLE001 — the generation itself succeeded; a usage write must not discard paid audio
             if attempt == _BILLING_ATTEMPTS:
@@ -679,6 +679,7 @@ def _dispatch_workflow_chain(
             composition_timeline=composition_timeline,
             enable_distribution=enable_distribution,
             platforms=platforms,
+            run_id=generation_result.get("run_id"),
         ).apply_async()
     except Exception as broker_err:  # noqa: BLE001 — generation already succeeded, so a broker failure of any kind must be recorded loudly and never re-mark a successful run as failed
         logger.critical(
@@ -738,7 +739,7 @@ def _fail_on_soft_timeout(
         },
         # Once the audio is handed to finalization, that path decides whether
         # the run failed; refunding here could free minutes for a run it completes.
-        refund_minutes=not handed_off,
+        refund_run_id=None if handed_off else task_id,
     )
     task.update_state(
         state='FAILURE',
@@ -796,7 +797,7 @@ def _retry_or_fail(
             },
             # A run that failed before its audio was handed on has nothing to
             # play; after that, finalization decides (see _fail_on_soft_timeout).
-            refund_minutes=not handed_off,
+            refund_run_id=None if handed_off else task_id,
         )
         if lock_held:
             release_generation_lock(episode_id, task_id)
@@ -892,7 +893,7 @@ def generate_podcast_task(
             distribution_requested=enable_distribution,
         )
         file_size_bytes, duration_seconds = _measure_audio(audio_file_path)
-        _bill_minutes(episode_id, duration_seconds, tts_provider)
+        _bill_minutes(episode_id, duration_seconds, tts_provider, task_id)
 
         # Completion
         _report_progress(self, episode_id, 'complete', 100, 'Podcast generated successfully')
@@ -904,7 +905,9 @@ def generate_podcast_task(
             "transcript_path": transcript_path,
             "duration_seconds": duration_seconds,
             "file_size_bytes": file_size_bytes,
-            "error": None
+            "error": None,
+            # The run that billed: downstream failures refund only this run.
+            "run_id": task_id,
         }
 
         _dispatch_downstream(
@@ -1049,7 +1052,7 @@ def finalize_episode_generation_task(
                         "error_message": f"S3 upload failed: {error_msg}",
                     }
                     # Billed when the audio was made; nothing reached storage.
-                    refund_billed_minutes(db, episode_id)
+                    refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
                     db.commit()
                     return {"status": "failed", "error": error_msg}
             else:
@@ -1172,7 +1175,7 @@ def finalize_episode_generation_task(
                             "stage": "failed",
                             "error_message": f"Finalization error: {str(e)}",
                         }
-                        refund_billed_minutes(db, episode_id)
+                        refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
                         db.commit()
                 except Exception as db_err:  # noqa: BLE001 — this is the last-resort status write; if the DB is unreachable the original error must still propagate rather than be masked by the cleanup's
                     logger.error(f"Failed to update episode status after error: {db_err}")
@@ -1218,7 +1221,8 @@ def held_distribution_workflow(episode_id: str, platforms: Dict[str, Dict[str, A
 
 
 def _composition_signature(
-	episode_id: str, composition_timeline: Optional[List[Dict[str, Any]]], output_path: Optional[str]
+	episode_id: str, composition_timeline: Optional[List[Dict[str, Any]]], output_path: Optional[str],
+	run_id: Optional[str] = None,
 ) -> tuple:
 	"""``(signature, composed_output_path)`` for the audio-composition stage."""
 	from src.tasks.audio_composition import merge_audio_snippets_task
@@ -1237,13 +1241,16 @@ def _composition_signature(
 	).set(
 		link=on_composition_complete.s(episode_id=episode_id),
 		link_error=on_workflow_failure.s(
-			episode_id=episode_id, task_name="merge_audio_snippets"
+			episode_id=episode_id, task_name="merge_audio_snippets", run_id=run_id
 		),
 	)
 	return composition_sig, composed_output
 
 
-def _upload_signature(episode_id: str, user_id: str, file_path: str, s3_bucket: Optional[str]):
+def _upload_signature(
+	episode_id: str, user_id: str, file_path: str, s3_bucket: Optional[str],
+	run_id: Optional[str] = None,
+):
 	"""S3 upload of the final artifact (composed if composition ran).
 
 	On success on_upload_complete persists Episode.s3_url; distribution gates on
@@ -1258,7 +1265,9 @@ def _upload_signature(episode_id: str, user_id: str, file_path: str, s3_bucket: 
 		content_type="audio/mpeg",
 	).set(
 		link=on_upload_complete.s(episode_id=episode_id),
-		link_error=on_workflow_failure.s(episode_id=episode_id, task_name="upload_to_s3"),
+		link_error=on_workflow_failure.s(
+			episode_id=episode_id, task_name="upload_to_s3", run_id=run_id
+		),
 	)
 
 
@@ -1272,6 +1281,7 @@ def build_generation_workflow(
 	output_path: Optional[str] = None,
 	enable_distribution: bool = False,
 	platforms: Optional[Dict[str, Dict[str, Any]]] = None,
+	run_id: Optional[str] = None,
 ) -> chain:
 	"""
 	Build a Celery workflow chain that uploads, optionally composes, and
@@ -1288,6 +1298,8 @@ def build_generation_workflow(
 		output_path: Output path for the composed audio file.
 		enable_distribution: Whether to include platform-distribution steps.
 		platforms: Mapping of platform_name → config dict for distribution.
+		run_id: The generation task that billed this run; its failure callbacks
+			refund only that run.
 
 	Returns:
 		A Celery ``chain`` object ready to be called with ``.apply_async()``.
@@ -1312,11 +1324,13 @@ def build_generation_workflow(
 	# Stage: audio composition (optional)
 	if enable_composition:
 		composition_sig, final_audio_path = _composition_signature(
-			episode_id, composition_timeline, output_path
+			episode_id, composition_timeline, output_path, run_id
 		)
 		workflow_tasks.append(composition_sig)
 
-	workflow_tasks.append(_upload_signature(episode_id, user_id, final_audio_path, s3_bucket))
+	workflow_tasks.append(
+		_upload_signature(episode_id, user_id, final_audio_path, s3_bucket, run_id)
+	)
 
 	# Stage: platform distribution (optional). All metadata (title/description/
 	# duration/explicit/audio_url) is read from the fresh Episode row inside

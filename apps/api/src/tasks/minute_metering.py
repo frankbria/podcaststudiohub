@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 
 
 def bill_generation_minutes(
-	episode_id: str, duration_seconds: float, provider: Optional[str]
+	episode_id: str, duration_seconds: float, provider: Optional[str],
+	run_id: Optional[str] = None,
 ) -> int:
 	"""Bill the episode's audio minutes once; return the minutes billed (0 if already)."""
 	minutes = billable_minutes_for_duration(duration_seconds, provider)
@@ -49,6 +50,7 @@ def bill_generation_minutes(
 				reserved_minutes=None,
 				billed_minutes=minutes,
 				billed_period_start=period_start,
+				billed_run_id=run_id,
 			)
 			.returning(Episode.user_id, Episode.tenant_id)
 		).first()
@@ -81,7 +83,7 @@ def bill_generation_minutes(
 	return minutes
 
 
-def refund_billed_minutes(db: Any, episode_id: str) -> int:
+def refund_billed_minutes(db: Any, episode_id: str, run_id: Optional[str]) -> int:
 	"""Take back the minutes the episode's current run billed; return how many.
 
 	For a run that ends ``failed`` after it was billed: the customer has no
@@ -89,12 +91,19 @@ def refund_billed_minutes(db: Any, episode_id: str) -> int:
 	the episode failed and commits), so the refund and the failure land
 	together. The episode row is locked and its record cleared, so a second
 	failure write for the same run refunds nothing. Usage never goes below 0.
+
+	Only the run that billed is refunded: ``run_id`` must match the task id
+	recorded at billing, so a late or redelivered callback from an earlier run
+	never refunds a newer one. No ``run_id`` refunds nothing.
 	"""
+	if not run_id:
+		return 0
 	billed = db.execute(
 		select(Episode.user_id, Episode.billed_minutes, Episode.billed_period_start)
 		.where(
 			Episode.id == uuid_module.UUID(episode_id),
 			Episode.billed_minutes.is_not(None),
+			Episode.billed_run_id == run_id,
 		)
 		.with_for_update()
 	).first()
@@ -103,7 +112,7 @@ def refund_billed_minutes(db: Any, episode_id: str) -> int:
 	db.execute(
 		update(Episode)
 		.where(Episode.id == uuid_module.UUID(episode_id))
-		.values(billed_minutes=None, billed_period_start=None)
+		.values(billed_minutes=None, billed_period_start=None, billed_run_id=None)
 		.execution_options(synchronize_session=False)
 	)
 	if billed.billed_minutes and billed.billed_period_start is not None:

@@ -700,15 +700,17 @@ async def change_subscription_tier(
 	return sub
 
 
-# Invoices that are owed (open) or about to be (draft, finalized within the hour).
-_OWED_INVOICE_STATUSES = ("open", "draft")
+# Invoices that are owed (open), about to be (draft, finalized within the hour),
+# or written off unpaid (uncollectible: the subscription can stay active).
+_OWED_INVOICE_STATUSES = ("open", "draft", "uncollectible")
 
 
 def _owes_an_invoice(stripe_sub: dict[str, Any]) -> bool:
 	"""Whether the subscription has a bill with money still due on it.
 
-	``past_due`` says so outright; otherwise any open or draft invoice with an
-	amount due counts (a renewal not yet attempted is still ``active``). A
+	``past_due`` says so outright; otherwise any open, draft or uncollectible
+	invoice with money left on it counts (a renewal not yet attempted is still
+	``active``, and so can be a subscription whose bill was written off). A
 	read failure propagates.
 	"""
 	if stripe_sub.get("status") == "past_due":
@@ -717,10 +719,18 @@ def _owes_an_invoice(stripe_sub: dict[str, Any]) -> bool:
 	if not subscription_id:
 		return False
 	return any(
-		(invoice.get("amount_due") or 0) > 0
+		_amount_left(invoice) > 0
 		for invoice_status in _OWED_INVOICE_STATUSES
 		for invoice in _list_invoices(subscription_id, status=invoice_status)
 	)
+
+
+def _amount_left(invoice: dict[str, Any]) -> int:
+	"""What is still unpaid on an invoice (``amount_remaining``, else ``amount_due``)."""
+	remaining = invoice.get("amount_remaining")
+	if remaining is None:
+		remaining = invoice.get("amount_due")
+	return remaining or 0
 
 
 def _latest_invoice_of(stripe_sub: dict[str, Any]) -> tuple[str | None, str | None]:

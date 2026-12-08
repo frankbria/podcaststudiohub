@@ -724,6 +724,55 @@ def test_a_failed_upload_in_finalize_refunds_the_run(held_episode, tmp_path):
 	assert _minutes_used(user_id) == 0
 
 
+def test_a_failed_finalize_whose_audio_already_left_keeps_the_bill(held_episode, tmp_path):
+	"""A successful upload deletes the local file. If a later step of an
+	earlier attempt failed, a retry finds the file gone: the audio may be
+	stored, so the run keeps its bill."""
+	from src.tasks import podcast_generation as pg
+	user_id, episode_id = _billed_episode(held_episode)
+
+	with patch.object(pg.settings, "AWS_S3_BUCKET", "bucket"), patch.object(
+		pg, "_upload_to_s3_with_retries",
+		return_value={"status": "failed", "error": "missing file"},
+	), patch.object(pg.finalize_episode_generation_task, "update_state"):
+		result = pg.finalize_episode_generation_task.run(
+			episode_id=episode_id,
+			generation_result={
+				"status": "success", "audio_file_path": str(tmp_path / "gone.mp3"),
+				"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
+			},
+		)
+
+	assert result["status"] == "failed"
+	assert _minutes_used(user_id) == 2
+
+
+@pytest.mark.parametrize("cause", ["broker_down", "no_user"])
+def test_a_run_whose_chain_was_never_queued_fails_and_refunds(held_episode, tmp_path, cause):
+	"""Nothing was queued that could deliver the audio, so the episode can
+	never finish: it is failed and its minutes go back."""
+	from src.tasks import podcast_generation as pg
+	user_id, episode_id = _billed_episode(held_episode)
+	audio = tmp_path / "a.mp3"
+	audio.write_bytes(b"ID3")
+	chain = MagicMock()
+	chain.apply_async.side_effect = ConnectionError("Redis unavailable")
+	resolved = (None, None) if cause == "no_user" else (user_id, None)
+
+	with patch.object(pg, "_persist_generation_metadata", return_value=resolved), patch.object(
+		pg, "_timeline_for", return_value=None
+	), patch.object(pg, "build_generation_workflow", return_value=chain):
+		pg._dispatch_workflow_chain(
+			episode_id,
+			{"status": "success", "audio_file_path": str(audio), "run_id": RUN},
+			enable_composition=False, composition_timeline=None,
+			enable_distribution=False, platforms=None,
+		)
+
+	assert _status(episode_id) == "failed"
+	assert _minutes_used(user_id) == 0
+
+
 def test_a_successful_upload_keeps_the_bill(held_episode, tmp_path):
 	from src.tasks import podcast_generation as pg
 	user_id, episode_id = _billed_episode(held_episode)

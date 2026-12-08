@@ -1031,7 +1031,7 @@ class TestChangeSubscriptionTier:
 		assert sub.tier == "pro"
 
 	@pytest.mark.asyncio
-	@pytest.mark.parametrize("owed_status", ["open", "draft"])
+	@pytest.mark.parametrize("owed_status", ["open", "draft", "uncollectible"])
 	async def test_with_stripe_a_downgrade_with_a_bill_owed_is_refused(
 		self, test_db, client, monkeypatch: pytest.MonkeyPatch, owed_status: str
 	) -> None:
@@ -1067,7 +1067,11 @@ class TestChangeSubscriptionTier:
 		}
 		bs._stripe_module.Invoice.list.side_effect = lambda **filters: (
 			{"data": [{"id": "in_zero", "amount_due": 0}]}
-			if filters.get("status") == "draft" else {"data": []}
+			if filters.get("status") == "draft"
+			# Written off but since paid in full out of band: nothing left.
+			else {"data": [{"id": "in_paid", "amount_due": 4900, "amount_remaining": 0}]}
+			if filters.get("status") == "uncollectible"
+			else {"data": []}
 		)
 
 		sub = await bs.change_subscription_tier(test_db, user_id, tenant_id, "creator")

@@ -654,6 +654,7 @@ def _dispatch_workflow_chain(
             "resolved, refusing to upload outside the tenant prefix",
             episode_id,
         )
+        _refund_undispatched(episode_id, generation_result)
         return
 
     composition_timeline = _timeline_for(
@@ -681,11 +682,46 @@ def _dispatch_workflow_chain(
             platforms=platforms,
             run_id=generation_result.get("run_id"),
         ).apply_async()
-    except Exception as broker_err:  # noqa: BLE001 — generation already succeeded, so a broker failure of any kind must be recorded loudly and never re-mark a successful run as failed
+    except Exception as broker_err:  # noqa: BLE001 — a broker failure of any kind must be recorded loudly; nothing was queued, so the run is failed and refunded below rather than retried
         logger.critical(
             "Celery broker unavailable after successful generation for "
             "episode %s — workflow chain could not be dispatched: %s",
             episode_id, broker_err,
+        )
+        _refund_undispatched(episode_id, generation_result)
+
+
+def _refund_undispatched(episode_id: str, generation_result: Dict[str, Any]) -> None:
+    """Fail and refund a billed run whose audio was handed to nothing.
+
+    No stage was queued that could still deliver the audio, so the episode
+    can never finish: it is marked failed and its minutes go back.
+    """
+    try:
+        _update_episode(
+            episode_id,
+            {"generation_status": "failed"},
+            {"status": "failed", "error": "The finished audio could not be queued for upload"},
+            refund_run_id=generation_result.get("run_id"),
+        )
+    except Exception as refund_err:  # noqa: BLE001 — a failed refund must not turn the already-logged dispatch failure into a task failure that re-runs paid generation
+        logger.error("Episode %s: could not refund the undispatched run: %s", episode_id, refund_err)
+
+
+def _refund_if_never_stored(db: Any, episode_id: str, generation_result: Dict[str, Any]) -> None:
+    """Refund a failed finalize only while its audio is still at its local path.
+
+    A successful upload (or the no-S3 move) takes the file away, so a missing
+    file means an earlier attempt may already have stored the audio, and that
+    run keeps its bill.
+    """
+    audio_file_path = generation_result.get("audio_file_path")
+    if audio_file_path and os.path.exists(audio_file_path):
+        refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
+    else:
+        logger.warning(
+            "Episode %s: finalize failed after its audio left %s; keeping the bill",
+            episode_id, audio_file_path,
         )
 
 
@@ -1052,7 +1088,7 @@ def finalize_episode_generation_task(
                         "error_message": f"S3 upload failed: {error_msg}",
                     }
                     # Billed when the audio was made; nothing reached storage.
-                    refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
+                    _refund_if_never_stored(db, episode_id, generation_result)
                     db.commit()
                     return {"status": "failed", "error": error_msg}
             else:
@@ -1175,7 +1211,7 @@ def finalize_episode_generation_task(
                             "stage": "failed",
                             "error_message": f"Finalization error: {str(e)}",
                         }
-                        refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
+                        _refund_if_never_stored(db, episode_id, generation_result)
                         db.commit()
                 except Exception as db_err:  # noqa: BLE001 — this is the last-resort status write; if the DB is unreachable the original error must still propagate rather than be masked by the cleanup's
                     logger.error(f"Failed to update episode status after error: {db_err}")

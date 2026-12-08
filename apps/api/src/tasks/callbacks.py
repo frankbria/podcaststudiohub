@@ -96,6 +96,17 @@ def _get_episode_for_update(db: Any, episode_id: str) -> Optional[Episode]:
 	).scalar_one_or_none()
 
 
+def _episode_status(episode_id: str) -> Optional[str]:
+	"""The episode's generation_status, or None when it can't be read."""
+	try:
+		with SyncSessionLocal() as db:
+			episode = db.get(Episode, uuid_module.UUID(episode_id))
+			return episode.generation_status if episode else None
+	except Exception as exc:  # noqa: BLE001 — a status read is advisory here; any failure falls back to the ordinary failure write
+		logger.warning("Could not read episode %s status: %s", episode_id, exc)
+		return None
+
+
 def _update_episode(
 	episode_id: str,
 	updates: Dict[str, Any],
@@ -535,6 +546,19 @@ def on_workflow_failure(
 		except Exception:  # pragma: no cover - backend best-effort  # noqa: BLE001 — best-effort enrichment of the error text only; the episode is marked failed below regardless, so no result-backend failure may divert that path
 			logger.debug("Could not fetch failure detail for task %s", task_id)
 
+	refund_run_id = run_id if task_name in _REFUNDED_ON_FAILURE else None
+	if refund_run_id and isinstance(exc, FileNotFoundError):
+		# The stage's input is gone: an earlier delivery of it may have stored
+		# the audio (and removed the file) before its worker died unacked. Keep
+		# the bill, and leave an episode that delivery already completed alone.
+		refund_run_id = None
+		if _episode_status(episode_id) == "complete":
+			logger.warning(
+				"Episode %s: redelivered '%s' found its input gone after the "
+				"episode completed; leaving it complete", episode_id, task_name,
+			)
+			return
+
 	error_message = f"Task '{task_name}' failed: {exc}"
 	updated = _update_episode(
 		episode_id,
@@ -545,7 +569,7 @@ def on_workflow_failure(
 			"error_message": error_message,
 			"failed_at": _utcnow_iso(),
 		},
-		refund_run_id=run_id if task_name in _REFUNDED_ON_FAILURE else None,
+		refund_run_id=refund_run_id,
 	)
 	if updated:
 		logger.error(

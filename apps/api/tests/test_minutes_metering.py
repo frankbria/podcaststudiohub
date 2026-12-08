@@ -799,8 +799,130 @@ def test_a_run_whose_chain_was_never_queued_fails_and_refunds(held_episode, tmp_
 
 	assert _status(episode_id) == "failed"
 	assert _minutes_used(user_id) == 0
-	# No upload task will run to remove the audio, so it is removed here.
-	assert not audio.exists()
+	# With no user nothing was published, so nothing will read the audio and
+	# it is removed. A failed publish may still have reached the broker, so
+	# the audio stays for the upload it may have queued.
+	assert audio.exists() == (cause == "broker_down")
+
+
+def test_a_retry_after_a_rolled_back_refund_still_refunds(held_episode, tmp_path):
+	"""A permanent S3 error removes the audio, then the failure write (and its
+	refund) is rolled back. The retry is told nothing was stored, so it
+	refunds even though the file is gone."""
+	from src.tasks import podcast_generation as pg
+	user_id, episode_id = _billed_episode(held_episode)
+	audio = tmp_path / "a.mp3"
+	audio.write_bytes(b"ID3")
+	task = pg.finalize_episode_generation_task
+	result_in = {
+		"status": "success", "audio_file_path": str(audio),
+		"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
+	}
+
+	def denied(**kwargs):
+		audio.unlink(missing_ok=True)
+		return {"status": "failed", "error": "AccessDenied"}
+
+	class Retry(Exception):
+		pass
+
+	with patch.object(pg.settings, "AWS_S3_BUCKET", "bucket"), patch.object(
+		pg, "_upload_to_s3_with_retries", side_effect=denied,
+	), patch.object(task, "update_state"), patch.object(
+		pg, "_refund_if_never_stored", side_effect=RuntimeError("database down"),
+	), patch.object(task, "retry", side_effect=Retry) as retry:
+		with pytest.raises(Retry):
+			task.run(episode_id=episode_id, generation_result=result_in)
+
+	assert _minutes_used(user_id) == 2
+	assert retry.call_args.kwargs["kwargs"]["audio_unstored"] is True
+
+	with patch.object(pg.settings, "AWS_S3_BUCKET", "bucket"), patch.object(
+		pg, "_upload_to_s3_with_retries", side_effect=denied,
+	), patch.object(task, "update_state"):
+		result = task.run(episode_id=episode_id, generation_result=result_in, audio_unstored=True)
+
+	assert result["status"] == "failed"
+	assert _minutes_used(user_id) == 0
+
+
+def test_a_retry_after_a_stored_upload_keeps_the_bill(held_episode, tmp_path):
+	"""The upload stored the audio but the commit failed: the retry is told
+	the audio may be stored, and keeps the bill when its own upload fails."""
+	from src.tasks import podcast_generation as pg
+	user_id, episode_id = _billed_episode(held_episode)
+	audio = tmp_path / "a.mp3"
+	audio.write_bytes(b"ID3")
+	task = pg.finalize_episode_generation_task
+
+	def stored(**kwargs):
+		audio.unlink()
+		return {"status": "success", "s3_url": "https://s3/x", "s3_key": "podcasts/x"}
+
+	class Retry(Exception):
+		pass
+
+	with patch.object(pg.settings, "AWS_S3_BUCKET", "bucket"), patch.object(
+		pg, "_upload_to_s3_with_retries", side_effect=stored,
+	), patch.object(task, "update_state"), patch.object(
+		pg, "refresh_project_rss_feed", side_effect=AssertionError("not reached"),
+	), patch("sqlalchemy.orm.Session.commit", side_effect=[None, RuntimeError("database down")]), patch.object(
+		task, "retry", side_effect=Retry,
+	) as retry:
+		with pytest.raises(Retry):
+			task.run(
+				episode_id=episode_id,
+				generation_result={
+					"status": "success", "audio_file_path": str(audio),
+					"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
+				},
+			)
+
+	assert retry.call_args.kwargs["kwargs"]["audio_unstored"] is False
+	assert _minutes_used(user_id) == 2
+
+
+def test_a_last_attempt_that_stored_the_audio_keeps_the_bill(held_episode, tmp_path):
+	"""The final allowed attempt uploads the audio, then its completion
+	commit fails: the audio is stored, so the run keeps its bill."""
+	from src.tasks import podcast_generation as pg
+	user_id, episode_id = _billed_episode(held_episode)
+	audio = tmp_path / "a.mp3"
+	audio.write_bytes(b"ID3")
+	task = pg.finalize_episode_generation_task
+
+	def stored(**kwargs):
+		audio.unlink()
+		return {"status": "success", "s3_url": "https://s3/x", "s3_key": "podcasts/x"}
+
+	commits = iter([None, RuntimeError("database down")])
+
+	def commit(self):
+		outcome = next(commits, None)
+		if outcome is not None:
+			raise outcome
+		return real_commit(self)
+
+	from sqlalchemy.orm import Session
+	real_commit = Session.commit
+	task.push_request(retries=task.max_retries)
+	try:
+		with patch.object(pg.settings, "AWS_S3_BUCKET", "bucket"), patch.object(
+			pg, "_upload_to_s3_with_retries", side_effect=stored,
+		), patch.object(task, "update_state"), patch.object(Session, "commit", commit):
+			with pytest.raises(RuntimeError):
+				task.run(
+					episode_id=episode_id,
+					generation_result={
+						"status": "success", "audio_file_path": str(audio),
+						"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
+					},
+				)
+	finally:
+		task.pop_request()
+
+	assert _status(episode_id) == "failed"
+	assert _minutes_used(user_id) == 2
 
 
 def test_a_successful_upload_keeps_the_bill(held_episode, tmp_path):
@@ -839,6 +961,27 @@ def test_a_workflow_stage_failing_before_the_audio_is_stored_refunds_the_run(hel
 
 	assert _status(episode_id) == "failed"
 	assert _minutes_used(user_id) == 0
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_a_redelivered_upload_that_finds_its_audio_gone_keeps_the_bill(held_episode, completed):
+	"""An upload stored the audio and removed the file, then its worker died
+	unacked. The redelivery fails on the missing file: that run keeps its
+	bill, and an episode the first delivery completed stays complete."""
+	from src.tasks.callbacks import on_workflow_failure
+	user_id, episode_id = _billed_episode(held_episode)
+	if completed:
+		with SyncSessionLocal() as db:
+			db.get(Episode, uuid.UUID(episode_id)).generation_status = "complete"
+			db.commit()
+
+	on_workflow_failure.run(
+		"task-id", exc=FileNotFoundError("/tmp/podcastfy-run-x/a.mp3"),
+		episode_id=episode_id, task_name="upload_to_s3", run_id=RUN,
+	)
+
+	assert _minutes_used(user_id) == 2
+	assert _status(episode_id) == ("complete" if completed else "failed")
 
 
 def test_a_redelivered_failure_from_an_earlier_run_keeps_the_new_runs_bill(held_episode):

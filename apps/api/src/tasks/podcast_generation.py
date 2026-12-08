@@ -688,14 +688,19 @@ def _dispatch_workflow_chain(
             "episode %s — workflow chain could not be dispatched: %s",
             episode_id, broker_err,
         )
-        _refund_undispatched(episode_id, generation_result)
+        # The audio stays: a publish can fail after the broker accepted it,
+        # and a queued upload would then need the file.
+        _refund_undispatched(episode_id, generation_result, remove_audio=False)
 
 
-def _refund_undispatched(episode_id: str, generation_result: Dict[str, Any]) -> None:
+def _refund_undispatched(
+    episode_id: str, generation_result: Dict[str, Any], remove_audio: bool = True
+) -> None:
     """Fail and refund a billed run whose audio was handed to nothing.
 
     No stage was queued that could still deliver the audio, so the episode
-    can never finish: it is marked failed and its minutes go back.
+    can never finish: it is marked failed and its minutes go back. Its audio
+    is removed too when nothing could have been queued to read it.
     """
     try:
         _update_episode(
@@ -707,19 +712,19 @@ def _refund_undispatched(episode_id: str, generation_result: Dict[str, Any]) -> 
     except Exception as refund_err:  # noqa: BLE001 — a failed refund must not turn the already-logged dispatch failure into a task failure that re-runs paid generation
         logger.error("Episode %s: could not refund the undispatched run: %s", episode_id, refund_err)
     # No upload task will run to remove it, and the episode can be regenerated.
-    if generation_result.get("audio_file_path"):
+    if remove_audio and generation_result.get("audio_file_path"):
         _cleanup_temp_file(generation_result["audio_file_path"])
 
 
 def _refund_if_never_stored(
     db: Any, episode_id: str, generation_result: Dict[str, Any], audio_was_local: bool
 ) -> None:
-    """Refund a failed finalize only if its audio was still local when this attempt began.
+    """Refund a failed finalize only if no attempt can have stored its audio.
 
-    A successful upload (or the no-S3 move) takes the file away, so a file
-    already gone at the start of an attempt means an earlier attempt may have
-    stored the audio, and that run keeps its bill. The check is made before
-    the upload because a permanently failed upload also deletes the file.
+    ``audio_was_local`` is what this attempt knew when it began: the file was
+    still local (a successful upload or the no-S3 move takes it away), or an
+    earlier attempt of this task reported that it stored nothing. Otherwise an
+    earlier attempt may have stored the audio, and that run keeps its bill.
     """
     if audio_was_local:
         refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
@@ -988,6 +993,7 @@ def finalize_episode_generation_task(
     self: Task,
     episode_id: str,
     generation_result: Dict[str, Any],
+    audio_unstored: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Post-generation callback: upload audio to S3 and update Episode in DB.
@@ -1004,14 +1010,23 @@ def finalize_episode_generation_task(
         self: Celery task instance
         episode_id: UUID of the episode being finalized
         generation_result: Result dict from generate_podcast_task
+        audio_unstored: Set by this task's own retries: whether every earlier
+            attempt left the audio unstored. None on a first attempt (or a
+            redelivery), where the local file decides.
 
     Returns:
         Dictionary with finalization results
     """
     logger.info(f"Finalizing episode {episode_id} after generation")
     # Read before anything can upload (or delete) it: see _refund_if_never_stored.
+    # A retry carries what earlier attempts knew, since a permanently failed
+    # upload also deletes the file and its refund may have been rolled back.
     local_audio = generation_result.get("audio_file_path")
-    audio_was_local = bool(local_audio) and os.path.exists(local_audio)
+    if audio_unstored is None:
+        audio_was_local = bool(local_audio) and os.path.exists(local_audio)
+    else:
+        audio_was_local = audio_unstored
+    stored_this_attempt = False
 
     # Open a synchronous database session (Celery cannot use async sessions)
     with SyncSessionLocal() as db:
@@ -1084,6 +1099,7 @@ def finalize_episode_generation_task(
                 )
 
                 if upload_result["status"] == "success":
+                    stored_this_attempt = True
                     s3_url = upload_result["s3_url"]
                     s3_key = upload_result["s3_key"]
                     logger.info(f"Successfully uploaded episode {episode_id} to S3: {s3_url}")
@@ -1105,6 +1121,7 @@ def finalize_episode_generation_task(
                 # stays downloadable from local disk (issue #292), then drop the
                 # per-run temp dir now that a persistent copy exists (issue #309).
                 persistent_path = _persist_local_audio(audio_file_path, episode_id)
+                stored_this_attempt = True
                 episode.file_path = persistent_path
                 finalized_local_path = persistent_path
                 _cleanup_temp_file(audio_file_path)
@@ -1220,12 +1237,23 @@ def finalize_episode_generation_task(
                             "stage": "failed",
                             "error_message": f"Finalization error: {str(e)}",
                         }
-                        _refund_if_never_stored(db, episode_id, generation_result, audio_was_local)
+                        _refund_if_never_stored(
+                            db, episode_id, generation_result,
+                            audio_was_local and not stored_this_attempt,
+                        )
                         db.commit()
                 except Exception as db_err:  # noqa: BLE001 — this is the last-resort status write; if the DB is unreachable the original error must still propagate rather than be masked by the cleanup's
                     logger.error(f"Failed to update episode status after error: {db_err}")
                 raise
-            raise self.retry(exc=e, countdown=calculate_backoff(self.request.retries))
+            raise self.retry(
+                exc=e,
+                countdown=calculate_backoff(self.request.retries),
+                kwargs={
+                    "episode_id": episode_id,
+                    "generation_result": generation_result,
+                    "audio_unstored": audio_was_local and not stored_this_attempt,
+                },
+            )
 
 
 def _distribution_signatures(episode_id: str, platforms: Dict[str, Dict[str, Any]]) -> list:

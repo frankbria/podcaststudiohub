@@ -700,9 +700,13 @@ async def change_subscription_tier(
 	return sub
 
 
-# Invoices that are owed (open), about to be (draft, finalized within the hour),
-# or written off unpaid (uncollectible: the subscription can stay active).
-_OWED_INVOICE_STATUSES = ("open", "draft", "uncollectible")
+# Invoices that are about to be owed (draft, finalized within the hour), owed
+# (open), or written off unpaid (uncollectible: the subscription can stay
+# active). Listed in that lifecycle order on purpose: an invoice only moves
+# forward through it, so one that changes state between two listings is
+# still seen in the later one (a draft finalized after the draft listing is
+# open by the time open invoices are listed).
+_OWED_INVOICE_STATUSES = ("draft", "open", "uncollectible")
 
 
 def _owes_an_invoice(stripe_sub: dict[str, Any]) -> bool:

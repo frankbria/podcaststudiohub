@@ -706,22 +706,28 @@ def _refund_undispatched(episode_id: str, generation_result: Dict[str, Any]) -> 
         )
     except Exception as refund_err:  # noqa: BLE001 — a failed refund must not turn the already-logged dispatch failure into a task failure that re-runs paid generation
         logger.error("Episode %s: could not refund the undispatched run: %s", episode_id, refund_err)
+    # No upload task will run to remove it, and the episode can be regenerated.
+    if generation_result.get("audio_file_path"):
+        _cleanup_temp_file(generation_result["audio_file_path"])
 
 
-def _refund_if_never_stored(db: Any, episode_id: str, generation_result: Dict[str, Any]) -> None:
-    """Refund a failed finalize only while its audio is still at its local path.
+def _refund_if_never_stored(
+    db: Any, episode_id: str, generation_result: Dict[str, Any], audio_was_local: bool
+) -> None:
+    """Refund a failed finalize only if its audio was still local when this attempt began.
 
-    A successful upload (or the no-S3 move) takes the file away, so a missing
-    file means an earlier attempt may already have stored the audio, and that
-    run keeps its bill.
+    A successful upload (or the no-S3 move) takes the file away, so a file
+    already gone at the start of an attempt means an earlier attempt may have
+    stored the audio, and that run keeps its bill. The check is made before
+    the upload because a permanently failed upload also deletes the file.
     """
-    audio_file_path = generation_result.get("audio_file_path")
-    if audio_file_path and os.path.exists(audio_file_path):
+    if audio_was_local:
         refund_billed_minutes(db, episode_id, generation_result.get("run_id"))
     else:
         logger.warning(
-            "Episode %s: finalize failed after its audio left %s; keeping the bill",
-            episode_id, audio_file_path,
+            "Episode %s: finalize failed after an earlier attempt took its audio "
+            "away from %s; keeping the bill",
+            episode_id, generation_result.get("audio_file_path"),
         )
 
 
@@ -1003,6 +1009,9 @@ def finalize_episode_generation_task(
         Dictionary with finalization results
     """
     logger.info(f"Finalizing episode {episode_id} after generation")
+    # Read before anything can upload (or delete) it: see _refund_if_never_stored.
+    local_audio = generation_result.get("audio_file_path")
+    audio_was_local = bool(local_audio) and os.path.exists(local_audio)
 
     # Open a synchronous database session (Celery cannot use async sessions)
     with SyncSessionLocal() as db:
@@ -1088,7 +1097,7 @@ def finalize_episode_generation_task(
                         "error_message": f"S3 upload failed: {error_msg}",
                     }
                     # Billed when the audio was made; nothing reached storage.
-                    _refund_if_never_stored(db, episode_id, generation_result)
+                    _refund_if_never_stored(db, episode_id, generation_result, audio_was_local)
                     db.commit()
                     return {"status": "failed", "error": error_msg}
             else:
@@ -1211,7 +1220,7 @@ def finalize_episode_generation_task(
                             "stage": "failed",
                             "error_message": f"Finalization error: {str(e)}",
                         }
-                        _refund_if_never_stored(db, episode_id, generation_result)
+                        _refund_if_never_stored(db, episode_id, generation_result, audio_was_local)
                         db.commit()
                 except Exception as db_err:  # noqa: BLE001 — this is the last-resort status write; if the DB is unreachable the original error must still propagate rather than be masked by the cleanup's
                     logger.error(f"Failed to update episode status after error: {db_err}")

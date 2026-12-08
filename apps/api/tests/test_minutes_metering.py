@@ -724,6 +724,34 @@ def test_a_failed_upload_in_finalize_refunds_the_run(held_episode, tmp_path):
 	assert _minutes_used(user_id) == 0
 
 
+def test_a_permanently_failed_upload_that_removes_the_audio_still_refunds(held_episode, tmp_path):
+	"""A permanent S3 error (AccessDenied) deletes the local audio before the
+	upload reports failure. Nothing was stored, so the run is refunded."""
+	from src.tasks import podcast_generation as pg
+	user_id, episode_id = _billed_episode(held_episode)
+	audio = tmp_path / "a.mp3"
+	audio.write_bytes(b"ID3")
+
+	def denied(**kwargs):
+		audio.unlink()
+		return {"status": "failed", "error": "AccessDenied"}
+
+	with patch.object(pg.settings, "AWS_S3_BUCKET", "bucket"), patch.object(
+		pg, "_upload_to_s3_with_retries", side_effect=denied,
+	), patch.object(pg.finalize_episode_generation_task, "update_state"):
+		result = pg.finalize_episode_generation_task.run(
+			episode_id=episode_id,
+			generation_result={
+				"status": "success", "audio_file_path": str(audio),
+				"duration_seconds": 61.0, "file_size_bytes": 3, "run_id": RUN,
+			},
+		)
+
+	assert result["status"] == "failed"
+	assert not audio.exists()
+	assert _minutes_used(user_id) == 0
+
+
 def test_a_failed_finalize_whose_audio_already_left_keeps_the_bill(held_episode, tmp_path):
 	"""A successful upload deletes the local file. If a later step of an
 	earlier attempt failed, a retry finds the file gone: the audio may be
@@ -771,6 +799,8 @@ def test_a_run_whose_chain_was_never_queued_fails_and_refunds(held_episode, tmp_
 
 	assert _status(episode_id) == "failed"
 	assert _minutes_used(user_id) == 0
+	# No upload task will run to remove the audio, so it is removed here.
+	assert not audio.exists()
 
 
 def test_a_successful_upload_keeps_the_bill(held_episode, tmp_path):

@@ -1080,6 +1080,10 @@ class TestChangeSubscriptionTier:
 			"create_prorations"
 		)
 		assert sub.tier == "creator"
+		# Listed in lifecycle order, so an invoice that is finalized (or
+		# written off) between two listings is still seen in the later one.
+		listed = [c.kwargs.get("status") for c in bs._stripe_module.Invoice.list.call_args_list]
+		assert listed == ["draft", "open", "uncollectible"]
 
 	@pytest.mark.asyncio
 	async def test_with_stripe_a_downgrade_is_503_when_invoices_cannot_be_read(

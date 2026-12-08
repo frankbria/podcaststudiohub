@@ -283,6 +283,37 @@ def test_a_tts_failure_after_scripting_does_not_rebuy_the_script(harness):
     assert harness.synthesise.call_args.args[1] == SCRIPT
 
 
+def test_a_transcript_storage_failure_does_not_rebuy_the_voice(harness):
+    """Billing gap (Dec 2026): the transcript is stored before the audio is
+    bought, so a storage failure retries without paying for the voice twice."""
+    from redis import Redis
+
+    from src.config import settings
+    from src.tasks import script_cache
+
+    task_id = f"test-{uuid4()}"
+    episode_id = str(uuid4())
+    harness.persist_transcript.side_effect = OSError("S3 put_object failed")
+    harness.task_id = task_id
+
+    def attempt():
+        return harness.run(episode_id=episode_id, text_content="Notes.")
+
+    try:
+        with pytest.raises(OSError):
+            attempt()
+        harness.synthesise.assert_not_called()
+        harness.persist_transcript.side_effect = None
+        result = attempt()
+    finally:
+        Redis.from_url(settings.REDIS_URL).delete(script_cache._key(task_id))
+
+    assert result["status"] == "success"
+    harness.generate_script.assert_called_once()
+    harness.synthesise.assert_called_once()
+    assert harness.persist_transcript.call_count == 2
+
+
 def test_a_flagged_script_is_held_for_review(harness):
     """#576: a script that endorses a site its sources never mention."""
     harness.generate_script.return_value = Script(

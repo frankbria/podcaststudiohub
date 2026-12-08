@@ -644,7 +644,22 @@ async def change_subscription_tier(
 			change["proration_behavior"] = "always_invoice"
 			change["payment_behavior"] = "error_if_incomplete"
 		else:
-			# A downgrade's unused time becomes a credit on the next invoice.
+			# A downgrade's unused time becomes a credit on the next invoice, so
+			# it is only offered on time that has been paid for: with a bill
+			# still owed, the credit would be for time the customer never paid.
+			try:
+				owes = _owes_an_invoice(stripe_sub)
+			except _stripe_error_class() as exc:
+				logger.warning("Reading invoices for user %s failed in Stripe: %s", user_id, exc)
+				raise HTTPException(
+					status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+					detail=_BILLING_UNREACHABLE,
+				) from exc
+			if owes:
+				raise HTTPException(
+					status_code=status.HTTP_402_PAYMENT_REQUIRED,
+					detail="Your subscription has an unpaid invoice. Settle it before changing plans.",
+				)
 			change["proration_behavior"] = "create_prorations"
 		try:
 			updated = _as_dict(
@@ -683,6 +698,43 @@ async def change_subscription_tier(
 	await db.commit()
 	await db.refresh(sub)
 	return sub
+
+
+# Invoices that are about to be owed (draft, finalized within the hour), owed
+# (open), or written off unpaid (uncollectible: the subscription can stay
+# active). Listed in that lifecycle order on purpose: an invoice only moves
+# forward through it, so one that changes state between two listings is
+# still seen in the later one (a draft finalized after the draft listing is
+# open by the time open invoices are listed).
+_OWED_INVOICE_STATUSES = ("draft", "open", "uncollectible")
+
+
+def _owes_an_invoice(stripe_sub: dict[str, Any]) -> bool:
+	"""Whether the subscription has a bill with money still due on it.
+
+	``past_due`` says so outright; otherwise any open, draft or uncollectible
+	invoice with money left on it counts (a renewal not yet attempted is still
+	``active``, and so can be a subscription whose bill was written off). A
+	read failure propagates.
+	"""
+	if stripe_sub.get("status") == "past_due":
+		return True
+	subscription_id = stripe_sub.get("id")
+	if not subscription_id:
+		return False
+	return any(
+		_amount_left(invoice) > 0
+		for invoice_status in _OWED_INVOICE_STATUSES
+		for invoice in _list_invoices(subscription_id, status=invoice_status)
+	)
+
+
+def _amount_left(invoice: dict[str, Any]) -> int:
+	"""What is still unpaid on an invoice (``amount_remaining``, else ``amount_due``)."""
+	remaining = invoice.get("amount_remaining")
+	if remaining is None:
+		remaining = invoice.get("amount_due")
+	return remaining or 0
 
 
 def _latest_invoice_of(stripe_sub: dict[str, Any]) -> tuple[str | None, str | None]:

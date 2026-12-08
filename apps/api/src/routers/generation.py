@@ -298,6 +298,7 @@ async def _enqueue_generation(
     # Held in the same transaction as 'queued', under a lock on the user's
     # usage row, so concurrent starts cannot overrun the plan (402 when over).
     prior_reserved = episode.reserved_minutes
+    prior_billed = (episode.billed_minutes, episode.billed_period_start, episode.billed_run_id)
     folded = await usage_service.reserve_generation_minutes(
         db, user.id, user.tenant_id, episode, minutes
     )
@@ -337,6 +338,9 @@ async def _enqueue_generation(
         episode.generation_status = prior_status
         episode.generation_progress = prior_progress
         episode.reserved_minutes = prior_reserved
+        (
+            episode.billed_minutes, episode.billed_period_start, episode.billed_run_id
+        ) = prior_billed
         episode.task_started_at = None
         await db.commit()
         raise HTTPException(

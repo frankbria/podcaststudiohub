@@ -16,6 +16,7 @@ from sqlalchemy import select
 from src.database import SyncSessionLocal
 from src.models.episode import Episode
 from src.models.storage_deletion_outbox import StorageDeletionOutbox
+from src.tasks.minute_metering import refund_billed_minutes
 from src.tasks.retry_utils import calculate_backoff
 from src.tasks.rss_refresh import refresh_project_rss_feed
 from src.tasks.s3_upload import _cleanup_temp_file
@@ -24,6 +25,12 @@ from src.worker import celery_app
 logger = logging.getLogger(__name__)
 
 _QUEUE_ORPHAN_ATTEMPTS = 3
+
+# Workflow stages whose failure leaves a billed run with nothing to play: the
+# audio was made (and billed) but never stored. Distribution runs after the
+# upload, so its audio exists and stays billed. generate_podcast refunds in its
+# own failure path, which knows whether the audio was already handed on.
+_REFUNDED_ON_FAILURE = frozenset({"merge_audio_snippets", "upload_to_s3"})
 
 
 def _queue_orphaned_storage(
@@ -89,10 +96,22 @@ def _get_episode_for_update(db: Any, episode_id: str) -> Optional[Episode]:
 	).scalar_one_or_none()
 
 
+def _episode_status(episode_id: str) -> Optional[str]:
+	"""The episode's generation_status, or None when it can't be read."""
+	try:
+		with SyncSessionLocal() as db:
+			episode = db.get(Episode, uuid_module.UUID(episode_id))
+			return episode.generation_status if episode else None
+	except Exception as exc:  # noqa: BLE001 — a status read is advisory here; any failure falls back to the ordinary failure write
+		logger.warning("Could not read episode %s status: %s", episode_id, exc)
+		return None
+
+
 def _update_episode(
 	episode_id: str,
 	updates: Dict[str, Any],
 	progress_updates: Optional[Dict[str, Any]] = None,
+	refund_run_id: Optional[str] = None,
 ) -> bool:
 	"""
 	Fetch an Episode from the database and apply updates atomically.
@@ -101,6 +120,9 @@ def _update_episode(
 		episode_id: UUID string of the episode to update.
 		updates: Dict of Episode column name → new value.
 		progress_updates: Dict merged into Episode.generation_progress JSONB.
+		refund_run_id: Also refund the minutes this run billed, in the same
+			transaction (a run that failed with no audio to show for it). Only
+			the run that billed is refunded; None refunds nothing.
 
 	Returns:
 		True if the episode was found and updated, False otherwise.
@@ -119,6 +141,8 @@ def _update_episode(
 				current_progress = dict(episode.generation_progress or {})
 				current_progress.update(progress_updates)
 				episode.generation_progress = current_progress
+
+			refund_billed_minutes(db, episode_id, refund_run_id)
 
 			db.commit()
 			return True
@@ -352,6 +376,15 @@ def on_distribution_complete(
 		)
 
 
+def _is_successful_upload(result: Any) -> bool:
+	"""Whether a chain result is upload_to_s3_task's success dict."""
+	return (
+		isinstance(result, dict)
+		and result.get("status") == "success"
+		and bool(result.get("s3_url"))
+	)
+
+
 @celery_app.task(bind=True, name="on_workflow_complete")
 def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) -> None:
 	"""
@@ -372,6 +405,15 @@ def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) ->
 
 			current_progress = dict(episode.generation_progress or {})
 
+			# When the upload is the chain's last stage, this callback and
+			# on_upload_complete are both links of that task and run in either
+			# order. The upload's own result carries the object, so record it
+			# here rather than read a successful upload as a missing one.
+			if not episode.s3_url and _is_successful_upload(result):
+				episode.s3_url = result["s3_url"]
+				episode.s3_key = result.get("s3_key")
+				current_progress.update({"upload": "complete", "uploaded_at": _utcnow_iso()})
+
 			# An episode with no s3_url was never uploaded, so there is nothing to
 			# play and it must never reach 'complete' (#498). Every workflow
 			# includes the upload stage (build_generation_workflow always appends
@@ -389,6 +431,8 @@ def on_workflow_complete(self: Task, result: Dict[str, Any], episode_id: str) ->
 				)
 				current_progress["completed_at"] = _utcnow_iso()
 				episode.generation_progress = current_progress
+				# No refund: the chain only reaches here after its upload stage
+				# succeeded, so the audio is stored; only recording it failed.
 				db.commit()
 				logger.error(
 					"Episode %s reached on_workflow_complete with no s3_url; "
@@ -465,6 +509,7 @@ def on_workflow_failure(
 	traceback: Any = None,
 	episode_id: str = "",
 	task_name: str = "unknown",
+	run_id: Optional[str] = None,
 ) -> None:
 	"""
 	Error callback fired when any task in the workflow fails.
@@ -486,6 +531,8 @@ def on_workflow_failure(
 		traceback: Full traceback string.
 		episode_id: UUID string of the episode.
 		task_name: Human-readable name of the task that failed.
+		run_id: The generation task that billed this workflow's run. A stage
+			failing before the audio is stored refunds that run, and only it.
 	"""
 	if exc is None and task_id:
 		# Old-style errback: pull the failure detail from the result backend so
@@ -499,6 +546,19 @@ def on_workflow_failure(
 		except Exception:  # pragma: no cover - backend best-effort  # noqa: BLE001 — best-effort enrichment of the error text only; the episode is marked failed below regardless, so no result-backend failure may divert that path
 			logger.debug("Could not fetch failure detail for task %s", task_id)
 
+	refund_run_id = run_id if task_name in _REFUNDED_ON_FAILURE else None
+	if refund_run_id and isinstance(exc, FileNotFoundError):
+		# The stage's input is gone: an earlier delivery of it may have stored
+		# the audio (and removed the file) before its worker died unacked. Keep
+		# the bill, and leave an episode that delivery already completed alone.
+		refund_run_id = None
+		if _episode_status(episode_id) == "complete":
+			logger.warning(
+				"Episode %s: redelivered '%s' found its input gone after the "
+				"episode completed; leaving it complete", episode_id, task_name,
+			)
+			return
+
 	error_message = f"Task '{task_name}' failed: {exc}"
 	updated = _update_episode(
 		episode_id,
@@ -509,6 +569,7 @@ def on_workflow_failure(
 			"error_message": error_message,
 			"failed_at": _utcnow_iso(),
 		},
+		refund_run_id=refund_run_id,
 	)
 	if updated:
 		logger.error(

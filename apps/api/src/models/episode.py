@@ -1,6 +1,6 @@
 """Episode model for podcast episodes"""
 
-from sqlalchemy import Column, Text, DateTime, Integer, BigInteger, Numeric, ForeignKey, UniqueConstraint, Index
+from sqlalchemy import Column, Text, Date, DateTime, Integer, BigInteger, Numeric, ForeignKey, UniqueConstraint, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 import uuid
@@ -47,6 +47,11 @@ class Episode(Base):
     # Allowance minutes held for a generation in flight; the worker clears it
     # when it bills the real length (usage_service / minute_metering).
     reserved_minutes = Column(Integer, nullable=True)
+    # What the current run billed, and the usage period it went to, so a run
+    # that fails after billing (its upload, say) is refunded (migration 023).
+    billed_minutes = Column(Integer, nullable=True)
+    billed_period_start = Column(Date, nullable=True)
+    billed_run_id = Column(Text, nullable=True)
     file_size_bytes = Column(BigInteger, nullable=True)
     transcript_path = Column(Text, nullable=True)
 

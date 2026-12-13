@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react"
 import Link from "next/link"
+import { LegalLinks } from "@/components/legal/LegalPage"
 import { useRouter, useSearchParams } from "next/navigation"
 import { signIn } from "next-auth/react"
 import { Button } from "@/components/ui/button"
@@ -72,7 +73,7 @@ export default function LoginPage() {
   }
 
   return (
-    <main id="main-content" className="min-h-screen flex items-center justify-center bg-background">
+    <main id="main-content" className="min-h-screen flex flex-col items-center justify-center bg-background">
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle>Podcast Studio Hub</CardTitle>
@@ -137,6 +138,7 @@ export default function LoginPage() {
           </form>
         </CardContent>
       </Card>
+      <LegalLinks className="mt-6" />
     </main>
   )
 }
